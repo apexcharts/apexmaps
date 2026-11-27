@@ -581,17 +581,19 @@ dark value under `.apexmaps--dark` when the two should differ.
 
 Dual licensed on the same terms as the rest of the family: a free **Community License** for
 individuals, non-profits, educators and organizations under $2M USD in annual revenue, budget or
-funding, and a paid Commercial or OEM license at or above that. One key works across every Apex product, so an ApexCharts or
-ApexGrid customer does not buy a second one for maps. See [LICENSE](LICENSE).
+funding, and a paid Commercial license at or above that. Whatever your size, shipping ApexMaps inside a
+product you distribute, or a hosted product where users build, customize, or configure maps, needs an
+OEM license. One key covers every Apex product your plan includes, so a customer whose plan includes
+the ApexMaps Premium features does not buy a second key for maps. See [LICENSE](LICENSE).
 
 What is licensed is a **set of features**, not map count, map size, or geometry downloads. There is
 no metering of map loads, no seat counting in the library, and no network call to check anything.
 
-The line is that **a map that answers a question is free, and a map that becomes an application is
-licensed.** A rule rather than a list, because a list invites an argument per feature and a rule
+The line is that **a map that answers a question needs no key, and a map that becomes an application
+uses Premium features that do.** The key is separate from the license itself, which applies to every map. A rule rather than a list, because a list invites an argument per feature and a rule
 survives the next one.
 
-| Free, always | Licensed |
+| No key needed | Premium (needs a key) |
 |---|---|
 | `choropleth`, `bubble` and `marker` series, and the automatic basemap | Point clustering (`cluster`) and point density (`type: 'hexbin'`) |
 | Every one of the 13 built-in projections, with spec objects | Projections you register yourself (`registerProjection`) |
@@ -614,9 +616,10 @@ without a key.
 ApexMaps.setLicense('APEX-xxxxxxxx') // before rendering; applies to every map on the page
 ```
 
-One key covers every Apex product, but **each product needs its own call**: `ApexMaps.setLicense()`
-and `ApexCharts.setLicense()` set different copies of the licence manager, because each library
-bundles its own. A page with a chart and a map calls both, with the same key. Get a license at
+One key covers every Apex product your plan includes. Current releases share the license on the page,
+so one `setLicense()` call on any of them licenses the others: a page that already calls
+`ApexCharts.setLicense()` needs no second call for its maps. Calling it on each library is harmless,
+and is still needed for ApexGrid Enterprise and for older releases that predate the shared license. Get a license at
 [apexcharts.com/pricing](https://apexcharts.com/pricing).
 
 Two commitments that do not change with tier:
