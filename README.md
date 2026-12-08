@@ -583,8 +583,10 @@ Dual licensed on the same terms as the rest of the family: a free **Community Li
 individuals, non-profits, educators and organizations under $2M USD in annual revenue, budget or
 funding, and a paid Commercial license at or above that. Whatever your size, shipping ApexMaps inside a
 product you distribute, or a hosted product where users build, customize, or configure maps, needs an
-OEM license. One key covers every Apex product your plan includes, so a customer whose plan includes
-the ApexMaps Premium features does not buy a second key for maps. See [LICENSE](LICENSE).
+OEM license, unless it is a free open-source project that qualifies under the Open-Source Projects
+section of the [LICENSE](LICENSE); anyone using the project in their own app or product still follows
+the terms above. One key covers every Apex product your plan includes, so a customer whose plan
+includes the ApexMaps Premium features does not buy a second key for maps.
 
 What is licensed is a **set of features**, not map count, map size, or geometry downloads. There is
 no metering of map loads, no seat counting in the library, and no network call to check anything.
