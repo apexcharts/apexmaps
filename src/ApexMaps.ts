@@ -9,7 +9,8 @@
  * @module ApexMaps
  */
 
-import { injectStyle, LicenseManager, OSThemeWatcher, Watermark } from 'apex-commons'
+import { injectStyle, LicenseManager, OSThemeWatcher, planAtLeast, Watermark } from 'apex-commons'
+import type { ApexPlan } from 'apex-commons'
 import { geoGraticule } from 'd3-geo'
 
 import css from './ApexMaps.css'
@@ -123,6 +124,9 @@ import type {
 } from './types'
 
 const VERSION = '1.5.1'
+
+/** The plan that includes the ApexMaps premium features. Basic maps need no key. */
+const MAPS_PREMIUM_PLAN: ApexPlan = 'premium'
 
 /**
  * How long a level change takes to settle, in ms.
@@ -3806,7 +3810,7 @@ class ApexMaps extends BaseChart {
    */
   private _requirePremium(feature: PremiumFeature): boolean {
     this._premiumUsed.add(feature)
-    const licensed = LicenseManager.isLicenseValid()
+    const licensed = planAtLeast(MAPS_PREMIUM_PLAN)
     if (!licensed && this._isDebug()) {
       console.warn(
         `ApexMaps: "${feature}" is a licensed feature. It works for evaluation, with a watermark. ` +
@@ -3840,13 +3844,17 @@ class ApexMaps extends BaseChart {
       return
     }
 
-    if (LicenseManager.isLicenseValid()) {
+    // Plan, never bare validity: a Pro or a free Community key is valid but
+    // does not include the premium features. The same `requires` goes to
+    // `Watermark`, so the re-check after signature verification agrees.
+    const options = { requires: MAPS_PREMIUM_PLAN }
+    if (planAtLeast(MAPS_PREMIUM_PLAN)) {
       // Left tracked on purpose. Signature verification is asynchronous, so this
       // verdict may be provisional, and the correction has to be able to come
       // back and mark this map.
-      Watermark.remove(this.element)
+      Watermark.remove(this.element, options)
     } else {
-      Watermark.add(this.element)
+      Watermark.add(this.element, options)
     }
   }
 

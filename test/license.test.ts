@@ -1,5 +1,6 @@
 // @vitest-environment jsdom
-import { describe, it, expect, beforeEach, afterEach } from 'vitest'
+import { generateKeyPairSync, sign } from 'node:crypto'
+import { describe, it, expect, beforeEach, afterEach, beforeAll, afterAll, vi } from 'vitest'
 import ApexMaps from '../src/ApexMaps'
 import { LicenseManager } from 'apex-commons'
 
@@ -205,5 +206,109 @@ describe('licence enforcement', () => {
     await settle()
 
     expect(el.querySelector(WATERMARK)).toBeNull()
+  })
+})
+
+describe('premium features need a Premium plan', () => {
+  // A Pro key, or a free Community key, is valid but does not include the
+  // premium features, so a premium map keeps the trial watermark. The decision
+  // reads the plan, never validity alone. Real signed keys, so the re-check
+  // after asynchronous signature verification runs too.
+  const { privateKey, publicKey } = generateKeyPairSync('ec', { namedCurve: 'prime256v1' })
+  const keys = LicenseManager as unknown as { publicKeysSpki: string[] }
+  let shipped: string[]
+  let el: HTMLElement
+
+  const signedKey = (plan: string) => {
+    const issueDate = '2020-01-01'
+    const expiryDate = '2999-01-01'
+    const sig = sign('sha256', Buffer.from(`v1|${issueDate}|${expiryDate}|${plan}|`, 'utf8'), {
+      dsaEncoding: 'ieee-p1363',
+      key: privateKey,
+    })
+      .toString('base64')
+      .replace(/\+/g, '-')
+      .replace(/\//g, '_')
+      .replace(/=+$/, '')
+    return envelope({ issueDate, expiryDate, plan, sig })
+  }
+
+  const verified = () => LicenseManager.getLicenseStatus().signatureVerified === true
+
+  beforeAll(() => {
+    shipped = keys.publicKeysSpki
+    keys.publicKeysSpki = [publicKey.export({ format: 'der', type: 'spki' }).toString('base64')]
+  })
+
+  afterAll(() => {
+    keys.publicKeysSpki = shipped
+  })
+
+  beforeEach(() => {
+    el = makeHost()
+    LicenseManager.setLicense('')
+    vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+  })
+
+  afterEach(() => {
+    el.remove()
+    LicenseManager.setLicense('')
+    vi.restoreAllMocks()
+  })
+
+  for (const plan of ['community', 'pro']) {
+    it(`keeps the watermark on a premium map with a valid ${plan} key`, async () => {
+      ApexMaps.setLicense(signedKey(plan))
+      const map = makeMap(el)
+      await map.render()
+      expect(LicenseManager.isLicenseValid()).toBe(true)
+      expect(el.querySelector(WATERMARK)).not.toBeNull()
+
+      await settle(verified)
+      expect(el.querySelector(WATERMARK)).not.toBeNull()
+      map.destroy()
+    })
+
+    it(`keeps the watermark when a ${plan} key arrives after the render`, async () => {
+      const map = makeMap(el)
+      await map.render()
+      ApexMaps.setLicense(signedKey(plan))
+
+      await settle(verified)
+      expect(el.querySelector(WATERMARK)).not.toBeNull()
+      map.destroy()
+    })
+
+    it(`leaves a free-tier map alone with a valid ${plan} key`, async () => {
+      ApexMaps.setLicense(signedKey(plan))
+      const map = makeFreeMap(el)
+      await map.render()
+
+      await settle(verified)
+      expect(el.querySelector(WATERMARK)).toBeNull()
+      map.destroy()
+    })
+  }
+
+  it('clears the watermark on a premium map with a Premium key', async () => {
+    ApexMaps.setLicense(signedKey('premium'))
+    const map = makeMap(el)
+    await map.render()
+    expect(el.querySelector(WATERMARK)).toBeNull()
+
+    await settle(verified)
+    expect(el.querySelector(WATERMARK)).toBeNull()
+    map.destroy()
+  })
+
+  it('clears the watermark when a Premium key arrives after the render', async () => {
+    const map = makeMap(el)
+    await map.render()
+    expect(el.querySelector(WATERMARK)).not.toBeNull()
+
+    ApexMaps.setLicense(signedKey('premium'))
+    await settle(() => verified() && el.querySelector(WATERMARK) === null)
+    expect(el.querySelector(WATERMARK)).toBeNull()
+    map.destroy()
   })
 })
