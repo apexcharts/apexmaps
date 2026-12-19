@@ -123,7 +123,7 @@ import type {
   ZoomControlsOptions,
 } from './types'
 
-const VERSION = '1.5.1'
+const VERSION = '1.5.2'
 
 /** The plan that includes the ApexMaps premium features. Basic maps need no key. */
 const MAPS_PREMIUM_PLAN: ApexPlan = 'premium'

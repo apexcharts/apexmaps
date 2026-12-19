@@ -1,6 +1,6 @@
 {
   "name": "apexmaps",
-  "version": "1.5.1",
+  "version": "1.5.2",
   "type": "module",
   "description": "Interactive geographic data visualization and storytelling for the ApexCharts ecosystem",
   "main": "dist/apexmaps.cjs",
@@ -41,7 +41,7 @@
     "wrappers/*"
   ],
   "dependencies": {
-    "apex-commons": "^0.11.0",
+    "apex-commons": "^0.12.0",
     "d3-geo": "^3.1.1",
     "topojson-client": "^3.1.0"
   },
