@@ -215,11 +215,27 @@ describe('premium features need a Premium plan', () => {
   // reads the plan, never validity alone. Real signed keys, so the re-check
   // after asynchronous signature verification runs too.
   const { privateKey, publicKey } = generateKeyPairSync('ec', { namedCurve: 'prime256v1' })
-  const keys = LicenseManager as unknown as { publicKeysSpki: string[] }
+  const keys = LicenseManager as unknown as { publicKeysSpki: string[]; publicKeysSpkiV2: string[] }
   let shipped: string[]
+  let shippedV2: string[]
   let el: HTMLElement
 
+  const b64u = (buffer: Buffer) =>
+    buffer.toString('base64').replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '')
+
+  // Paid keys are v1. Community keys exist only in the APEX2 format, which
+  // apex-commons verifies against its own list; a Community key in the v1
+  // format is refused outright and would never reach the plan gate.
   const signedKey = (plan: string) => {
+    if (plan === 'community') {
+      const json = { v: 2, tier: 'community', iat: '2020-01-01', exp: '2999-01-01' }
+      const sig = sign('sha256', Buffer.from(`v2|${json.iat}|${json.exp}|community||`, 'utf8'), {
+        dsaEncoding: 'ieee-p1363',
+        key: privateKey,
+      })
+      return `APEX2-${b64u(Buffer.from(JSON.stringify(json), 'utf8'))}.${b64u(sig)}`
+    }
+
     const issueDate = '2020-01-01'
     const expiryDate = '2999-01-01'
     const sig = sign('sha256', Buffer.from(`v1|${issueDate}|${expiryDate}|${plan}|`, 'utf8'), {
@@ -237,11 +253,15 @@ describe('premium features need a Premium plan', () => {
 
   beforeAll(() => {
     shipped = keys.publicKeysSpki
-    keys.publicKeysSpki = [publicKey.export({ format: 'der', type: 'spki' }).toString('base64')]
+    shippedV2 = keys.publicKeysSpkiV2
+    const spki = publicKey.export({ format: 'der', type: 'spki' }).toString('base64')
+    keys.publicKeysSpki = [spki]
+    keys.publicKeysSpkiV2 = [spki]
   })
 
   afterAll(() => {
     keys.publicKeysSpki = shipped
+    keys.publicKeysSpkiV2 = shippedV2
   })
 
   beforeEach(() => {
