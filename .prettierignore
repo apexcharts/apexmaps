@@ -10,3 +10,10 @@ package-lock.json
 # src, test and scripts (see package.json "format:check").
 *.md
 examples/
+
+# A verbatim copy of projects/tools/scripts/write-release.mjs, kept in that
+# repository's style so a later copy diffs cleanly against the original.
+scripts/write-release.mjs
+# Written by that script. Its `// prettier-ignore` keeps the object as written
+# but not the trailing semicolon under this repo's `semi: false`.
+src/release.generated.ts

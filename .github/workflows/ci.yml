@@ -18,6 +18,9 @@ jobs:
           node-version: 22
           cache: npm
       - run: npm ci
+      # src/release.generated.ts and package.json `releaseDate` match the version,
+      # so a bump that skipped `npm version` fails here rather than at publish.
+      - run: npm run check:release
       - run: npm run typecheck
       - run: npm run lint
       - run: npm run format:check

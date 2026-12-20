@@ -36,6 +36,14 @@ export default [
   {
     // `**/dist/**` rather than `dist/**`: the wrappers build into their own dist,
     // and linting a minified bundle reports a hundred things about terser's output.
-    ignores: ['**/dist/**', '**/node_modules/**', 'coverage/**', 'examples/data/**'],
+    // `src/release.generated.ts` is written by scripts/write-release.mjs, whose
+    // blanket `eslint-disable` header this config reports as unused.
+    ignores: [
+      '**/dist/**',
+      '**/node_modules/**',
+      'coverage/**',
+      'examples/data/**',
+      'src/release.generated.ts',
+    ],
   },
 ]

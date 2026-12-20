@@ -9,7 +9,14 @@
  * @module ApexMaps
  */
 
-import { injectStyle, LicenseManager, OSThemeWatcher, planAtLeast, Watermark } from 'apex-commons'
+import {
+  injectStyle,
+  LicenseManager,
+  noticeKeyless,
+  OSThemeWatcher,
+  planAtLeast,
+  Watermark,
+} from 'apex-commons'
 import type { ApexPlan } from 'apex-commons'
 import { geoGraticule } from 'd3-geo'
 
@@ -122,8 +129,10 @@ import type {
   ViewChangePayload,
   ZoomControlsOptions,
 } from './types'
+import { RELEASE } from './release.generated'
 
-const VERSION = '1.5.2'
+/** Written with `RELEASE` by `npm version` (scripts/write-release.mjs), never by hand. */
+const VERSION: string = RELEASE.version
 
 /** The plan that includes the ApexMaps premium features. Basic maps need no key. */
 const MAPS_PREMIUM_PLAN: ApexPlan = 'premium'
@@ -314,6 +323,8 @@ class ApexMaps extends BaseChart {
    * an edge case.
    */
   private readonly _premiumUsed = new Set<PremiumFeature>()
+  /** True while `render()` awaits the geometry, before `_checkPremium` has run. */
+  private _geometryPending = false
   /**
    * Premium features used imperatively, which nothing writes to yet.
    *
@@ -400,7 +411,17 @@ class ApexMaps extends BaseChart {
     this._mountShell()
     this._measure()
 
-    const resolved = await resolveMap(this._mapSource())
+    // Read by the keyless notice's predicate: a map whose geometry is still on
+    // the way has not run `_checkPremium` yet, but its options already say
+    // whether it will carry the watermark. Cleared on failure too, since a map
+    // that never draws never shows one.
+    this._geometryPending = true
+    let resolved: Awaited<ReturnType<typeof resolveMap>>
+    try {
+      resolved = await resolveMap(this._mapSource())
+    } finally {
+      this._geometryPending = false
+    }
 
     // destroy() may have run while the geometry loaded (a fast unmount, React
     // StrictMode's mount/unmount/mount). Finishing the tail would rebuild the
@@ -426,6 +447,7 @@ class ApexMaps extends BaseChart {
     this._reportDiagnostics()
     this._checkPremium()
     this._evaluateLicense()
+    this._noticeKeyless()
 
     this.rendered = true
     this.emit('rendered', { instance: this })
@@ -3730,21 +3752,34 @@ class ApexMaps extends BaseChart {
    * whatever the first render decided.
    */
   private _checkPremium(): void {
-    const config = this.config
-
-    // Rebuilt, not accumulated. Every gate below reads the resolved config, so the
+    // Rebuilt, not accumulated. Every gate reads the resolved config, so the
     // answer is recomputable, and the alternative is a watermark that survives the
     // removal of the option that earned it. `_evaluateLicense` is only reached
     // from `_requirePremium` (which has just added an entry) or after this method
     // returns, so clearing here cannot flicker a watermark off mid-pass.
     this._premiumUsed.clear()
+    for (const feature of this._configPremium()) this._requirePremium(feature)
+  }
 
-    if (config.chart.context === 'story') this._requirePremium('story')
-    if (config.link?.group) this._requirePremium('linkGroup')
+  /**
+   * The premium features the current options put into use, without recording
+   * them. `_checkPremium` records these after a render; the keyless notice also
+   * reads them for a map whose geometry is still loading.
+   *
+   * @param meta The geometry's provenance, which answers the grid-layout gate.
+   *   Defaults to the drawn map's.
+   */
+  private _configPremium(meta: MapMeta | undefined = this.mapMeta): PremiumFeature[] {
+    const config = this.config
+    const used: PremiumFeature[] = []
+    const use = (feature: PremiumFeature) => used.push(feature)
+
+    if (config.chart.context === 'story') use('story')
+    if (config.link?.group) use('linkGroup')
     // Configured, not drawn: a map below `minZoom`, or briefly on a projection
     // the tiles cannot use, would otherwise gain and lose the watermark as the
     // reader zooms, and the answer would stop being recomputable from the config.
-    if (config.geo?.tiles?.url) this._requirePremium('tiles')
+    if (config.geo?.tiles?.url) use('tiles')
 
     const annotations = config.annotations
     if (
@@ -3752,7 +3787,7 @@ class ApexMaps extends BaseChart {
       (annotations?.features?.length ?? 0) > 0 ||
       (annotations?.areas?.length ?? 0) > 0
     ) {
-      this._requirePremium('annotations')
+      use('annotations')
     }
 
     // By the name the caller asked for, so every built-in stays free, including
@@ -3761,7 +3796,7 @@ class ApexMaps extends BaseChart {
     const projection = config.geo?.projection
     const projectionName = typeof projection === 'string' ? projection : projection?.name
     if (projectionName && isCustomProjection(projectionName)) {
-      this._requirePremium('customProjection')
+      use('customProjection')
     }
 
     // Read off the resolved geometry rather than off `geo.layout`, which is the
@@ -3770,34 +3805,35 @@ class ApexMaps extends BaseChart {
     // layout id (`map: 'us/states@hex'`), and `registerLayout` with a table of
     // your own. All three are the same feature, and the option is only present
     // for the first, so gating on it would leave two free routes to a licensed
-    // representation. `mapMeta` is set before this runs on every path that can
-    // change the map, so the answer stays recomputable.
-    if (this.mapMeta?.layout) this._requirePremium('gridLayout')
+    // representation. `mapMeta` is set before `_checkPremium` runs on every path
+    // that can change the map, so the answer stays recomputable.
+    if (meta?.layout) use('gridLayout')
 
     for (const series of config.series ?? []) {
-      if (series.type === 'arc' || series.type === 'line') this._requirePremium('routes')
+      if (series.type === 'arc' || series.type === 'line') use('routes')
       // A `cluster` object present at all means clustering is on, so only an
       // explicit `enabled: false` opts out.
       if ('cluster' in series && series.cluster && series.cluster.enabled !== false) {
-        this._requirePremium('clustering')
+        use('clustering')
       }
       // Priced with clustering, not with the free point series: both summarise
       // points into an aggregate the reader cannot get back to the originals from.
-      if (series.type === 'hexbin') this._requirePremium('hexbin')
+      if (series.type === 'hexbin') use('hexbin')
       // Priced with the grid layouts: both draw the geography as something
       // other than its own outline.
-      if (series.type === 'pixel') this._requirePremium('pixelMap')
+      if (series.type === 'pixel') use('pixelMap')
       // Configured counts as used: the reader can drill whether or not they have
       // clicked yet, exactly as with a link group.
-      if ('drilldown' in series && series.drilldown) this._requirePremium('drilldown')
+      if ('drilldown' in series && series.drilldown) use('drilldown')
       // Gated per kind rather than as one "fill" feature, because they are priced
       // apart: patterns are a legibility and print concern, imagery is a different
       // product (flags, satellite, portraits) with its own support surface.
       if ('fill' in series && series.fill) {
-        if (series.fill.pattern) this._requirePremium('patternFill')
-        if (series.fill.image) this._requirePremium('imageFill')
+        if (series.fill.pattern) use('patternFill')
+        if (series.fill.image) use('imageFill')
       }
     }
+    return used
   }
 
   /**
@@ -3831,7 +3867,7 @@ class ApexMaps extends BaseChart {
 
     // The watermark is the trial state for premium capability, not a tax on the
     // free tier: with no premium feature in use it is never added.
-    if (this._premiumUsed.size === 0 && this._premiumInvoked.size === 0) {
+    if (!this._usesPremium()) {
       // Untracked, not merely erased. Reconciliation inside apex-commons is
       // licence-driven (paint every tracked container whenever the licence is
       // invalid) while this policy is usage-driven, and `Watermark.remove`
@@ -3848,14 +3884,84 @@ class ApexMaps extends BaseChart {
     // does not include the premium features. The same `requires` goes to
     // `Watermark`, so the re-check after signature verification agrees.
     const options = { requires: MAPS_PREMIUM_PLAN }
-    if (planAtLeast(MAPS_PREMIUM_PLAN)) {
+    if (this._premiumMarkShows()) {
+      Watermark.add(this.element, options)
+    } else {
       // Left tracked on purpose. Signature verification is asynchronous, so this
       // verdict may be provisional, and the correction has to be able to come
       // back and mark this map.
       Watermark.remove(this.element, options)
-    } else {
-      Watermark.add(this.element, options)
     }
+  }
+
+  /** Whether this map uses any premium feature, by option or by API call. */
+  private _usesPremium(): boolean {
+    return this._premiumUsed.size > 0 || this._premiumInvoked.size > 0
+  }
+
+  /**
+   * Whether this map shows the premium trial watermark: the one decision
+   * `_evaluateLicense` paints, and the one the keyless notice (and, from 2.0, the
+   * badge) defers to, so the page never carries two marks for one map.
+   *
+   * A predicate rather than a DOM read: the watermark reconcile runs from a
+   * `LicenseManager.onChange` listener whose order against any other is not
+   * ours, so the DOM can lag the key by one listener.
+   */
+  private _premiumMarkShows(): boolean {
+    return !this._destroyed && hasDom() && this._usesPremium() && !planAtLeast(MAPS_PREMIUM_PLAN)
+  }
+
+  /**
+   * `_premiumMarkShows`, or about to: also true for a map whose geometry is
+   * still loading when its options already put a premium feature in use, since
+   * the watermark lands the moment the geometry does. Only the keyless notice
+   * reads this; painting stays on `_premiumMarkShows`, which waits for the draw.
+   */
+  private _premiumMarkDue(): boolean {
+    if (this._premiumMarkShows()) return true
+    if (!this._geometryPending || this._destroyed || !hasDom()) return false
+    if (planAtLeast(MAPS_PREMIUM_PLAN)) return false
+    return this._premiumInvoked.size > 0 || this._configPremium(this._pendingMeta()).length > 0
+  }
+
+  /**
+   * The provenance the pending geometry will have, as far as it is known
+   * without loading it: a registered id (a layout id included) carries its
+   * meta in the registry, so a grid layout is recognised before it draws.
+   */
+  private _pendingMeta(): MapMeta | undefined {
+    try {
+      const source = this._mapSource()
+      return typeof source === 'string' ? mapMeta(source) : undefined
+    } catch {
+      return undefined
+    }
+  }
+
+  /**
+   * The family's one console line for a keyless production page (apex-commons
+   * `noticeKeyless`). Called on every render; commons logs at most once per page,
+   * across products and bundle copies, 2 s after the first call, and only if the
+   * page is still keyless then. Visual output is unchanged.
+   *
+   * `resolveKey`: ApexMaps has no per-instance key, only the page key
+   * `ApexMaps.setLicense` stores in `LicenseManager`, which commons reads itself;
+   * it is passed so a future per-map key has one place to join.
+   *
+   * `trialWatermark`: true while ANY live map on the page shows the premium
+   * watermark. The page's first render owns the 2 s check, and that map may be
+   * a free one (or one React StrictMode has already destroyed) while another map
+   * carries the watermark, which already says what the line would say. A
+   * premium map still loading its geometry counts too (`_premiumMarkDue`), or a
+   * slow URL would let the line out just before that map's watermark lands.
+   */
+  private _noticeKeyless(): void {
+    noticeKeyless(RELEASE, {
+      resolveKey: () => LicenseManager.getKey(),
+      trialWatermark: () =>
+        GLOBAL.instances.some((entry) => entry.instance?._premiumMarkDue?.() === true),
+    })
   }
 
   /**

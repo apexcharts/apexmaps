@@ -1,6 +1,7 @@
 {
   "name": "apexmaps",
   "version": "1.5.2",
+  "releaseDate": "2026-12-19",
   "type": "module",
   "description": "Interactive geographic data visualization and storytelling for the ApexCharts ecosystem",
   "main": "dist/apexmaps.cjs",
@@ -41,20 +42,22 @@
     "wrappers/*"
   ],
   "dependencies": {
-    "apex-commons": "^0.12.0",
+    "apex-commons": "^0.13.0",
     "d3-geo": "^3.1.1",
     "topojson-client": "^3.1.0"
   },
   "scripts": {
     "prebuild": "node -e \"require('node:fs').rmSync('dist', { recursive: true, force: true })\"",
     "build": "rollup -c && npm run build:types",
-    "prepublishOnly": "npm run build && npm run build:wrappers && npm test && npm run check:size && npm run check:license",
+    "prepublishOnly": "npm run check:release && npm run build && npm run build:wrappers && npm test && npm run check:size && npm run check:license",
+    "version": "node scripts/write-release.mjs . --badge-from 2",
     "build:wrappers": "npm run build --workspaces --if-present",
     "examples": "npm run build && node scripts/serve.mjs 8084",
     "serve": "node scripts/serve.mjs",
     "check:examples": "node scripts/check-examples.mjs",
     "check:size": "node scripts/check-size.mjs",
     "check:license": "node scripts/check-license-enforcement.mjs",
+    "check:release": "node scripts/write-release.mjs . --check --badge-from 2",
     "check:geo": "node scripts/check-geo-package.mjs",
     "check:layout": "node scripts/check-hex-layout.mjs",
     "check:geo-source": "node scripts/check-geo-source.mjs",

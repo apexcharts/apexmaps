@@ -26,9 +26,19 @@
  * free tier is not a smaller bug than a missing one on a forged key, it is the
  * same bug pointed at paying-nothing customers, and it shipped in 0.1.0.
  *
+ * The keyless notice (1.6) is checked the same way, and has to be: it is a
+ * `console.warn` 2 seconds after the first keyless render on a production host,
+ * and seeing its text in a bundle proves nothing about whether the call and the
+ * timer survived the build. Each built core bundle (ES, UMD, IIFE) is loaded in a
+ * fresh jsdom page per case, in its own process (the notice dedupes per page
+ * through a `globalThis` slot), with a fake clock so "2 seconds" is exact:
+ * exactly one line on https://example.com/, none on http://localhost/, none with
+ * a key set (before render or inside the 2 seconds), none while the premium
+ * trial watermark shows.
+ *
  * Usage:
- *   node scripts/check-license-enforcement.mjs              # dist/apexmaps.esm.js
- *   node scripts/check-license-enforcement.mjs <bundle>
+ *   node scripts/check-license-enforcement.mjs              # dist/apexmaps.esm.js, notice on all three
+ *   node scripts/check-license-enforcement.mjs <bundle>     # both checks on that bundle
  *
  * Set APEX_TEST_LICENSE_KEY to additionally assert that a real production-signed
  * key is accepted. Skipped when unset, because signing one needs the private key.
@@ -37,85 +47,103 @@
  * runs it before anything reaches npm.
  */
 
-import { existsSync } from 'node:fs'
+import { execFileSync } from 'node:child_process'
+import { existsSync, readFileSync } from 'node:fs'
+import { createRequire } from 'node:module'
 import { resolve } from 'node:path'
-import { pathToFileURL } from 'node:url'
+import { fileURLToPath, pathToFileURL } from 'node:url'
+import vm from 'node:vm'
+import { keylessNoticeText } from 'apex-commons'
 import { JSDOM } from 'jsdom'
 
 const ROOT = resolve(import.meta.dirname, '..')
+const SELF = fileURLToPath(import.meta.url)
 const WATERMARK = '[data-apexcharts-watermark]'
-const bundlePath = resolve(ROOT, process.argv[2] ?? 'dist/apexmaps.esm.js')
+const args = process.argv.slice(2)
+const noticeWorker = args[0] === '--notice-worker' ? args.slice(1) : null
+const bundleArg = noticeWorker ? undefined : args[0]
+const bundlePath = resolve(ROOT, bundleArg ?? 'dist/apexmaps.esm.js')
 
-if (!existsSync(bundlePath)) {
+if (!noticeWorker && !existsSync(bundlePath)) {
   console.error(`\n  ${bundlePath} is missing. Run \`npm run build\` first.\n`)
   process.exit(1)
 }
 
 // --- a DOM, before the bundle is imported ------------------------------------
 // The bundle injects its stylesheet at import time, guarded on `document`, so the
-// globals have to exist first. That is also why the import below is dynamic.
+// globals have to exist first. That is also why the bundle is loaded dynamically.
 
-const dom = new JSDOM('<!doctype html><html><body></body></html>', {
-  // Serves rAF, which the animation paths use.
-  pretendToBeVisual: true,
-  // A real origin: a domain-locked key is checked against the hostname.
-  url: 'https://apexmaps.test/',
-})
-
-globalThis.window = dom.window
-globalThis.document = dom.window.document
-// Node defines its own `navigator` as a getter-only property, so plain assignment
-// throws. jsdom's carries the userAgent the DOM paths read.
-Object.defineProperty(globalThis, 'navigator', {
-  value: dom.window.navigator,
-  configurable: true,
-  writable: true,
-})
-for (const key of [
-  'CustomEvent',
-  'DOMParser',
-  'Element',
-  'Event',
-  'HTMLElement',
-  'Image',
-  'MouseEvent',
-  'Node',
-  'PointerEvent',
-  'SVGElement',
-  'XMLSerializer',
-  'cancelAnimationFrame',
-  'requestAnimationFrame',
-]) {
-  const value = dom.window[key]
-  if (value === undefined || globalThis[key] !== undefined) continue
-  globalThis[key] =
-    typeof value === 'function' && !/^[A-Z]/.test(key) ? value.bind(dom.window) : value
+/** A page at `url`, installed as the globals the bundle reads. */
+function installDom(url) {
+  const dom = new JSDOM('<!doctype html><html><body></body></html>', {
+    // Serves rAF, which the animation paths use.
+    pretendToBeVisual: true,
+    // A real origin: a domain-locked key is checked against the hostname, and the
+    // keyless notice against the host.
+    url,
+  })
+  installGlobals(dom)
+  return dom
 }
-// Not `globalThis.getComputedStyle = dom.window.getComputedStyle`: it throws
-// unless `this` is the window, and `Watermark.paint` calls it on every container.
-globalThis.getComputedStyle = (...args) => dom.window.getComputedStyle(...args)
 
-// jsdom implements neither, and both are on the render path: the reduced-motion
-// query decides animation, and a string `chart.height` starts an observer.
-dom.window.matchMedia = () => ({
-  matches: false,
-  media: '',
-  addEventListener() {},
-  removeEventListener() {},
-  addListener() {},
-  removeListener() {},
-  dispatchEvent: () => false,
-})
-globalThis.matchMedia = dom.window.matchMedia
-class ResizeObserverStub {
-  observe() {}
-  unobserve() {}
-  disconnect() {}
+function installGlobals(dom) {
+  globalThis.window = dom.window
+  // In a browser `globalThis` is the window, so commons reads the page's host from
+  // `globalThis.location` (and `origin` for about: and blob: documents).
+  globalThis.location = dom.window.location
+  globalThis.origin = dom.window.origin
+  globalThis.document = dom.window.document
+  // Node defines its own `navigator` as a getter-only property, so plain assignment
+  // throws. jsdom's carries the userAgent the DOM paths read.
+  Object.defineProperty(globalThis, 'navigator', {
+    value: dom.window.navigator,
+    configurable: true,
+    writable: true,
+  })
+  for (const key of [
+    'CustomEvent',
+    'DOMParser',
+    'Element',
+    'Event',
+    'HTMLElement',
+    'Image',
+    'MouseEvent',
+    'Node',
+    'PointerEvent',
+    'SVGElement',
+    'XMLSerializer',
+    'cancelAnimationFrame',
+    'requestAnimationFrame',
+  ]) {
+    const value = dom.window[key]
+    if (value === undefined || globalThis[key] !== undefined) continue
+    globalThis[key] =
+      typeof value === 'function' && !/^[A-Z]/.test(key) ? value.bind(dom.window) : value
+  }
+  // Not `globalThis.getComputedStyle = dom.window.getComputedStyle`: it throws
+  // unless `this` is the window, and `Watermark.paint` calls it on every container.
+  globalThis.getComputedStyle = (...args) => dom.window.getComputedStyle(...args)
+
+  // jsdom implements neither, and both are on the render path: the reduced-motion
+  // query decides animation, and a string `chart.height` starts an observer.
+  dom.window.matchMedia = () => ({
+    matches: false,
+    media: '',
+    addEventListener() {},
+    removeEventListener() {},
+    addListener() {},
+    removeListener() {},
+    dispatchEvent: () => false,
+  })
+  globalThis.matchMedia = dom.window.matchMedia
+  class ResizeObserverStub {
+    observe() {}
+    unobserve() {}
+    disconnect() {}
+  }
+  globalThis.ResizeObserver = ResizeObserverStub
+  dom.window.ResizeObserver = ResizeObserverStub
 }
-globalThis.ResizeObserver = ResizeObserverStub
-dom.window.ResizeObserver = ResizeObserverStub
-
-const { default: ApexMaps } = await import(pathToFileURL(bundlePath).href)
 
 // --- keys ---------------------------------------------------------------------
 
@@ -166,6 +194,209 @@ const BASE = {
 
 /** A licensed feature, so the licence verdict is observable at all. */
 const PREMIUM = { ...BASE, chart: { context: 'story' } }
+
+// --- the keyless notice, one fresh page per case --------------------------------
+
+/** The built core bundles, each loaded the way its consumers load it. */
+const NOTICE_BUNDLES = bundleArg
+  ? { [bundleArg]: bundlePath }
+  : {
+      'apexmaps.esm.js': resolve(ROOT, 'dist/apexmaps.esm.js'),
+      'apexmaps.cjs': resolve(ROOT, 'dist/apexmaps.cjs'),
+      'apexmaps.min.js': resolve(ROOT, 'dist/apexmaps.min.js'),
+    }
+
+/**
+ * `warnings` is how many notice lines the page may log in total. `keyAt` sets a
+ * key that many ms after the render; `watermark` asserts the premium mark the
+ * notice defers to is really painted, so that case cannot pass on a map that
+ * forgot its premium feature.
+ */
+const NOTICE_CASES = {
+  'keyless, production host': { url: 'https://example.com/', options: BASE, warnings: 1 },
+  'keyless, localhost': { url: 'http://localhost/', options: BASE, warnings: 0 },
+  'key set before render': { url: 'https://example.com/', key: FORGED, options: BASE, warnings: 0 },
+  'key set 1 s after render': {
+    url: 'https://example.com/',
+    keyAt: 1000,
+    options: BASE,
+    warnings: 0,
+  },
+  'premium watermark shows': {
+    url: 'https://example.com/',
+    options: PREMIUM,
+    watermark: true,
+    warnings: 0,
+  },
+}
+
+/**
+ * A clock the case drives by hand, so "after 2 seconds" is exact and the case
+ * does not wait 2 real seconds. Only `setTimeout` is replaced: the notice reads
+ * the global at call time, and the render path needs nothing else to finish.
+ */
+function installFakeClock() {
+  let now = 0
+  let nextId = 1
+  const timers = new Map()
+  globalThis.setTimeout = (fn, ms = 0, ...rest) => {
+    const id = nextId++
+    timers.set(id, { at: now + Math.max(0, Number(ms) || 0), fn, args: rest })
+    return id
+  }
+  globalThis.clearTimeout = (id) => void timers.delete(id)
+  return {
+    advance(ms) {
+      const end = now + ms
+      for (;;) {
+        let due = null
+        for (const [id, t] of timers) if (t.at <= end && (!due || t.at < due[1].at)) due = [id, t]
+        if (!due) break
+        timers.delete(due[0])
+        now = due[1].at
+        due[1].fn(...due[1].args)
+      }
+      now = end
+    },
+  }
+}
+
+async function loadBundle(file) {
+  if (file.endsWith('.min.js')) {
+    // A script tag: the IIFE assigns the global.
+    vm.runInThisContext(readFileSync(file, 'utf-8'), { filename: file })
+    return globalThis.ApexMaps
+  }
+  if (file.endsWith('.cjs')) return createRequire(import.meta.url)(file)
+  return (await import(pathToFileURL(file).href)).default
+}
+
+/** One case in this process, a fresh page. Prints the result as JSON on stdout. */
+async function runNoticeCase(file, caseName) {
+  const spec = NOTICE_CASES[caseName]
+  const dom = installDom(spec.url)
+  const clock = installFakeClock()
+  const pkg = JSON.parse(readFileSync(resolve(ROOT, 'package.json'), 'utf-8'))
+  const line = keylessNoticeText({
+    product: 'apexmaps',
+    version: pkg.version,
+    date: '',
+    badge: false,
+  })
+  let exact = 0
+  let any = 0
+  console.warn = (...parts) => {
+    const text = parts.join(' ')
+    if (text === line) exact++
+    if (text.includes('has no license key')) any++
+  }
+  console.error = () => {}
+  console.info = () => {}
+  console.log = () => {}
+
+  const ApexMaps = await loadBundle(file)
+  if (typeof ApexMaps !== 'function') throw new Error(`no ApexMaps class in ${file}`)
+  if (spec.key) ApexMaps.setLicense(spec.key)
+
+  const mount = async () => {
+    const el = dom.window.document.createElement('div')
+    Object.defineProperty(el, 'clientWidth', { value: 800, configurable: true })
+    Object.defineProperty(el, 'clientHeight', { value: 400, configurable: true })
+    dom.window.document.body.appendChild(el)
+    const map = new ApexMaps(el, spec.options)
+    await map.render()
+    return el
+  }
+
+  const el = await mount()
+  const watermark = el.querySelector(WATERMARK) !== null
+  if (spec.keyAt) {
+    clock.advance(spec.keyAt)
+    ApexMaps.setLicense(FORGED)
+    clock.advance(1999 - spec.keyAt)
+  } else {
+    clock.advance(1999)
+  }
+  const early = any
+  clock.advance(1)
+  const atTwo = exact
+  // A second map and 10 more seconds: still one line per page.
+  await mount()
+  clock.advance(10_000)
+  process.stdout.write(JSON.stringify({ early, atTwo, exact, any, watermark }) + '\n')
+}
+
+/** Every notice case for every bundle, each in its own process. */
+function checkNotice() {
+  const rows = []
+  let bad = false
+  for (const [name, file] of Object.entries(NOTICE_BUNDLES)) {
+    if (!existsSync(file)) {
+      rows.push({
+        name: `${name}: present`,
+        status: 'FAIL',
+        detail: 'missing, run `npm run build`',
+      })
+      bad = true
+      continue
+    }
+    for (const [caseName, spec] of Object.entries(NOTICE_CASES)) {
+      let result
+      try {
+        const out = execFileSync(process.execPath, [SELF, '--notice-worker', file, caseName], {
+          encoding: 'utf-8',
+          stdio: ['ignore', 'pipe', 'pipe'],
+        })
+        result = JSON.parse(out.trim().split('\n').pop())
+      } catch (err) {
+        rows.push({
+          name: `${name}: ${caseName}`,
+          status: 'FAIL',
+          detail: String(err.stderr || err.message).trim(),
+        })
+        bad = true
+        continue
+      }
+      const problems = []
+      if (result.early !== 0) problems.push(`${result.early} line(s) before 2 s`)
+      if (result.atTwo !== Math.min(spec.warnings, 1))
+        problems.push(`${result.atTwo} line(s) at 2 s`)
+      if (result.exact !== spec.warnings)
+        problems.push(`${result.exact} exact line(s) in all, expected ${spec.warnings}`)
+      if (result.any !== result.exact)
+        problems.push(`${result.any - result.exact} other keyless line(s)`)
+      if (spec.watermark && !result.watermark) problems.push('the premium watermark never showed')
+      rows.push({
+        name: `${name}: ${caseName}`,
+        status: problems.length ? 'FAIL' : 'ok',
+        detail: problems.length
+          ? problems.join('; ')
+          : `${result.exact} notice line${result.exact === 1 ? ', at 2 s' : 's'}, as expected`,
+      })
+      if (problems.length) bad = true
+    }
+  }
+  return { rows, bad }
+}
+
+if (noticeWorker) {
+  try {
+    await runNoticeCase(...noticeWorker)
+    process.exit(0)
+  } catch (err) {
+    process.stderr.write(`${err?.stack ?? err}\n`)
+    process.exit(1)
+  }
+}
+
+// --- the watermark cases, one page ---------------------------------------------
+
+const dom = installDom('https://apexmaps.test/')
+// The notice cases above run in their own pages. Here the keys change between
+// cases on one page, so a notice the first keyless case scheduled would land in
+// whichever case is running 2 s later; mark the page as already told.
+globalThis.__apex_notice_v1__ = { keyless: 'logged' }
+const ApexMaps = await loadBundle(bundlePath)
 
 // --- cases --------------------------------------------------------------------
 
@@ -304,7 +535,18 @@ for (const row of rows) {
 }
 console.log('')
 
+const notice = checkNotice()
+const noticeWidth = Math.max(...notice.rows.map((r) => r.name.length))
+console.log('  keyless notice, built bundles in a fresh page each\n')
+for (const row of notice.rows) {
+  console.log(`  ${row.name.padEnd(noticeWidth)}  ${row.status.padEnd(5)}  ${row.detail}`)
+}
+console.log('')
+
 if (failed) {
   console.error('  The shipped bundle does not enforce the licence as configured.\n')
-  process.exit(1)
 }
+if (notice.bad) {
+  console.error('  The shipped bundle does not log the keyless notice as configured.\n')
+}
+if (failed || notice.bad) process.exit(1)
