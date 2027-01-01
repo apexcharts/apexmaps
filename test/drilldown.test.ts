@@ -495,6 +495,45 @@ describe('drilldown', () => {
     expect(el.querySelector('.apexmaps-breadcrumb')).toBe(null)
   })
 
+  /**
+   * The trail is a row above the plot, and a percentage height is a share of
+   * the container the trail is in too. Drawing the trail after the level was
+   * fitted left the plot its full height with the trail on top of it, so the
+   * map ran out of the bottom of a fixed-height card by the trail's height.
+   * jsdom lays nothing out, so the trail is given the 29px a browser gives it.
+   */
+  it('fits each level in the room the trail leaves under a percentage height', async () => {
+    const real = HTMLElement.prototype.getBoundingClientRect
+    const spy = vi
+      .spyOn(HTMLElement.prototype, 'getBoundingClientRect')
+      .mockImplementation(function () {
+        if (this === el)
+          return { width: 400, height: 300, top: 0, left: 0, right: 400, bottom: 300 }
+        if (this.classList.contains('apexmaps-breadcrumb')) {
+          return { width: 400, height: 29, top: 0, left: 0, right: 400, bottom: 29 }
+        }
+        return real.call(this)
+      })
+    try {
+      await render({
+        chart: { width: '100%', height: '100%' },
+        legend: { show: false },
+      })
+      expect(map.viewport.height).toBe(300)
+
+      await map.drillTo('CA')
+      expect(el.querySelector('.apexmaps-breadcrumb')).not.toBe(null)
+      expect(map.viewport.height).toBe(271)
+      expect(el.querySelector('.apexmaps-plot').style.height).toBe('271px')
+
+      await map.drillUp()
+      expect(el.querySelector('.apexmaps-breadcrumb')).toBe(null)
+      expect(map.viewport.height).toBe(300)
+    } finally {
+      spy.mockRestore()
+    }
+  })
+
   it('names the root crumb from the option when given one', async () => {
     await render({
       series: [

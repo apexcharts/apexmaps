@@ -408,9 +408,11 @@ export function applyResponsive(config: ResolvedOptions, width: number): Resolve
   if (!Array.isArray(rules) || !rules.length) return config
 
   // Narrowest matching breakpoint wins, so rules can be declared in any order.
+  // Each merge overrides the one before it, so the rules are merged widest
+  // first and the narrowest, the one written for this width, lands last.
   const matching = rules
     .filter((r) => typeof r?.breakpoint === 'number' && width <= r.breakpoint)
-    .sort((a, b) => a.breakpoint - b.breakpoint)
+    .sort((a, b) => b.breakpoint - a.breakpoint)
 
   let out = config
   for (const rule of matching) if (rule.options) out = merge(out, rule.options)

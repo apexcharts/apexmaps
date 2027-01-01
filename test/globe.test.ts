@@ -681,3 +681,337 @@ function greatCircle([lon0, lat0], [lon1, lat1]) {
     ) / r
   )
 }
+
+/**
+ * Point series on a globe.
+ *
+ * The bug this exists to prevent: a projection's point call applies no clip
+ * angle, so a place behind the planet projects straight through the sphere and
+ * lands on the visible face, mirrored, with a tooltip that answers for it.
+ */
+describe('point series on a globe', () => {
+  /** Lon 0 faces the viewer; the other two are behind the planet. */
+  const NEAR: [number, number] = [0, 0]
+  const ANTIPODE: [number, number] = [180, 0]
+  const TOKYO: [number, number] = [139.7, 35.7]
+  const PLACES = [
+    { name: 'Near', lon: NEAR[0], lat: NEAR[1] },
+    { name: 'Antipode', lon: ANTIPODE[0], lat: ANTIPODE[1] },
+    { name: 'Tokyo', lon: TOKYO[0], lat: TOKYO[1] },
+  ]
+  const still = { width: 400, height: 400, animations: { enabled: false } }
+  const marks = () => [...el.querySelectorAll('g.apexmaps-mark')]
+  const markNames = () => marks().map((g) => g.getAttribute('data-key') ?? '')
+
+  it('draws only the markers on the visible face, and swaps them when the globe turns', async () => {
+    await renderGlobe({ chart: still, series: [{ type: 'marker', name: 'Cities', data: PLACES }] })
+    await flush()
+    expect(marks()).toHaveLength(1)
+    expect(markNames()[0]).toContain('Near')
+
+    map.rotateTo([180, 0, 0])
+    await flush()
+    expect(marks()).toHaveLength(2)
+    expect(markNames().some((name) => name.includes('Near'))).toBe(false)
+  })
+
+  it('hides far-side bubbles, so nothing behind the planet can be hovered', async () => {
+    await renderGlobe({
+      chart: still,
+      series: [{ type: 'bubble', name: 'Cities', data: PLACES.map((p) => ({ ...p, value: 5 })) }],
+    })
+    await flush()
+    expect(el.querySelectorAll('circle.apexmaps-bubble')).toHaveLength(1)
+    const placed = map.series[0].items.filter((item) => item.world)
+    expect(placed.map((item) => item.name)).toEqual(['Near'])
+  })
+
+  it('leaves far-side points out of hexbin cells and cluster counts', async () => {
+    const hidden = Array.from({ length: 40 }, (_, i) => ({ lon: 170 + (i % 8), lat: -4 + i / 5 }))
+    await renderGlobe({
+      chart: still,
+      series: [{ type: 'hexbin', name: 'Bins', data: hidden, radius: 10 }],
+    })
+    await flush()
+    expect(el.querySelectorAll('path.apexmaps-bin')).toHaveLength(0)
+
+    map.destroy()
+    await renderGlobe({
+      chart: still,
+      series: [{ type: 'marker', name: 'Clustered', data: hidden, cluster: {} }],
+    })
+    await flush()
+    const total = map.series[0]
+      .clusters(map.viewport.camera.k)
+      .reduce((sum, cluster) => sum + cluster.count, 0)
+    expect(total).toBe(0)
+    expect(marks()).toHaveLength(0)
+  })
+
+  it('honours the gnomonic default 60 degree clip, not just the hemisphere', async () => {
+    await renderGlobe({
+      chart: still,
+      geo: { map: AROUND_THE_WORLD, projection: 'gnomonic', view: { fit: 'world' } },
+      series: [
+        {
+          type: 'marker',
+          name: 'Cities',
+          data: [
+            { name: 'Inside', lon: 30, lat: 0 },
+            // 70 degrees out: on the near hemisphere, but past the gnomonic clip,
+            // where the projection still returns a finite point off the map.
+            { name: 'Outside', lon: 70, lat: 0 },
+          ],
+        },
+      ],
+    })
+    await flush()
+    expect(markNames()).toHaveLength(1)
+    expect(markNames()[0]).toContain('Inside')
+  })
+
+  it('drops far-side point annotations and arc endpoint dots', async () => {
+    await renderGlobe({
+      chart: still,
+      annotations: {
+        points: [
+          { at: NEAR, label: 'Here' },
+          { at: ANTIPODE, label: 'There' },
+        ],
+      },
+      series: [
+        {
+          type: 'arc',
+          name: 'Route',
+          endpoints: { show: true },
+          data: [{ from: NEAR, to: TOKYO, value: 1 }],
+        },
+      ],
+    })
+    await flush()
+    expect(map.annotations.resolved.map((a) => a.id)).toEqual(['point-0'])
+    const ends = map.series[0].endpoints(map.viewport)
+    expect(ends.map((end) => end.key)).toEqual(['end-0.0000,0.0000'])
+  })
+
+  it('keeps a joined region that starts behind the planet, and places it once it turns into view', async () => {
+    await renderGlobe({
+      chart: still,
+      series: [
+        { type: 'marker', name: 'Joined', joinBy: ['iso_a3', 'code'], data: [{ code: 'CCC' }] },
+      ],
+    })
+    await flush()
+    expect(marks()).toHaveLength(0)
+    expect(map.warnings.join(' ')).not.toContain('no position')
+
+    map.rotateTo([180, 0, 0])
+    await flush()
+    expect(marks()).toHaveLength(1)
+  })
+
+  it('still reports where a hidden place would land, for camera moves to the far side', async () => {
+    // A camera move measures its target before the sphere turns, so the plain
+    // projection has to keep answering for places behind the planet.
+    await renderGlobe()
+    expect(map.viewport.project(ANTIPODE)).not.toBeNull()
+  })
+
+  it('moves bubbles across the horizon as the globe turns', async () => {
+    // The rotation path, `Bubble.reproject`, not the first placement.
+    await renderGlobe({
+      chart: still,
+      series: [{ type: 'bubble', name: 'Cities', data: PLACES.map((p) => ({ ...p, value: 5 })) }],
+    })
+    await flush()
+    map.rotateTo([180, 0, 0])
+    await flush()
+    const placed = map.series[0].items.filter((item) => item.world).map((item) => item.name)
+    expect(placed.sort()).toEqual(['Antipode', 'Tokyo'])
+    expect(el.querySelectorAll('circle.apexmaps-bubble')).toHaveLength(2)
+  })
+
+  it('rebins hexbin points as the globe turns them in and out of view', async () => {
+    const near = Array.from({ length: 40 }, (_, i) => ({ lon: -4 + (i % 8), lat: -4 + i / 5 }))
+    await renderGlobe({
+      chart: still,
+      series: [{ type: 'hexbin', name: 'Bins', data: near, radius: 10 }],
+    })
+    await flush()
+    expect(el.querySelectorAll('path.apexmaps-bin').length).toBeGreaterThan(0)
+    map.rotateTo([180, 0, 0])
+    await flush()
+    expect(el.querySelectorAll('path.apexmaps-bin')).toHaveLength(0)
+    expect(map.series[0].items.every((item) => item.world == null)).toBe(true)
+  })
+
+  it('keeps a joined bubble region that starts behind the planet, and places it once in view', async () => {
+    await renderGlobe({
+      chart: still,
+      series: [
+        {
+          type: 'bubble',
+          name: 'Joined',
+          joinBy: ['iso_a3', 'code'],
+          data: [{ code: 'CCC', value: 5 }],
+        },
+      ],
+    })
+    await flush()
+    expect(el.querySelectorAll('circle.apexmaps-bubble')).toHaveLength(0)
+    expect(map.warnings.join(' ')).not.toContain('no position')
+
+    map.rotateTo([180, 0, 0])
+    await flush()
+    expect(el.querySelectorAll('circle.apexmaps-bubble')).toHaveLength(1)
+  })
+
+  it('draws a straight (geodesic: false) route only when both of its ends are in view', async () => {
+    await renderGlobe({
+      chart: still,
+      series: [
+        {
+          type: 'arc',
+          name: 'Chords',
+          geodesic: false,
+          data: [
+            { from: NEAR, to: [40, 0], value: 1 },
+            { from: NEAR, to: TOKYO, value: 2 },
+            { from: TOKYO, to: NEAR, value: 3 },
+          ],
+        },
+      ],
+    })
+    await flush()
+    const byValue = (v: number) => map.series[0].items.find((item) => item.value === v)
+    expect(byValue(1).d).toBeTruthy()
+    // Tokyo is behind the planet: a chord to its mirror image is a lie, from
+    // either end.
+    expect(byValue(2).d).toBe('')
+    expect(byValue(2).anchor).toBeUndefined()
+    expect(byValue(3).d).toBe('')
+  })
+})
+
+/**
+ * Where a route's tooltip and keyboard focus sit on a globe: on its middle
+ * (an arc's great-circle midpoint, a line's middle vertex) when that is in view,
+ * on the stroke nearest it when only part of the route is, nowhere when none
+ * of it is.
+ */
+describe('route anchors on a globe', () => {
+  const still = { width: 400, height: 400, animations: { enabled: false } }
+  const dist = (a: number[], b: number[]) => Math.hypot(a[0] - b[0], a[1] - b[1])
+
+  async function routes(type: 'arc' | 'line', data: unknown[]) {
+    await renderGlobe({ chart: still, series: [{ type, name: 'Routes', data }] })
+    await flush()
+    return (value: number) => map.series[0].items.find((item) => item.value === value)
+  }
+
+  it('anchors an arc on its midpoint when that is in view', async () => {
+    const item = await routes('arc', [{ from: [-30, 0], to: [30, 0], value: 1 }])
+    const at = map.viewport.project([0, 0])
+    expect(dist(item(1).anchor, at)).toBeLessThan(0.5)
+  })
+
+  it('anchors an arc whose midpoint is past the horizon on its visible stroke', async () => {
+    // Midpoint at 100°E, just behind the limb; the stretch from 70°E to 90°E
+    // is drawn, and the anchor belongs where it meets the horizon.
+    const item = await routes('arc', [{ from: [70, 0], to: [130, 0], value: 1 }])
+    expect(item(1).d).toBeTruthy()
+    expect(item(1).anchor).toBeDefined()
+    expect(dist(item(1).anchor, map.viewport.project([90, 0]))).toBeLessThan(1)
+  })
+
+  it('drops the anchor of an arc with nothing in view', async () => {
+    const item = await routes('arc', [{ from: [120, 0], to: [160, 0], value: 1 }])
+    expect(item(1).d).toBe('')
+    expect(item(1).anchor).toBeUndefined()
+  })
+
+  it('anchors a line on its middle vertex, not an end or the geometric middle', async () => {
+    const item = await routes('line', [
+      {
+        path: [
+          [-40, 0],
+          [-30, 0],
+          [50, 0],
+        ],
+        value: 1,
+      },
+    ])
+    expect(dist(item(1).anchor, map.viewport.project([-30, 0]))).toBeLessThan(0.5)
+  })
+
+  it('anchors a line whose middle vertex is past the horizon on its visible stroke', async () => {
+    const item = await routes('line', [
+      {
+        path: [
+          [60, 0],
+          [100, 0],
+          [140, 0],
+        ],
+        value: 1,
+      },
+    ])
+    expect(item(1).d).toBeTruthy()
+    expect(dist(item(1).anchor, map.viewport.project([90, 0]))).toBeLessThan(1)
+  })
+
+  it('drops the anchor of a line with nothing in view', async () => {
+    const item = await routes('line', [
+      {
+        path: [
+          [120, 0],
+          [150, 0],
+          [170, 0],
+        ],
+        value: 1,
+      },
+    ])
+    expect(item(1).anchor).toBeUndefined()
+  })
+
+  it('moves a line anchor onto the face when the globe turns it into view', async () => {
+    const item = await routes('line', [
+      {
+        path: [
+          [120, 0],
+          [150, 0],
+          [170, 0],
+        ],
+        value: 1,
+      },
+    ])
+    map.rotateTo([-150, 0, 0])
+    await flush()
+    expect(dist(item(1).anchor, map.viewport.project([150, 0]))).toBeLessThan(0.5)
+  })
+
+  it('leaves far-side line end dots out', async () => {
+    await renderGlobe({
+      chart: still,
+      series: [
+        {
+          type: 'line',
+          name: 'Route',
+          endpoints: { show: true },
+          data: [
+            {
+              path: [
+                [0, 0],
+                [40, 0],
+                [150, 0],
+              ],
+              value: 1,
+            },
+          ],
+        },
+      ],
+    })
+    await flush()
+    const ends = map.series[0].endpoints(map.viewport)
+    expect(ends.map((end) => end.key)).toEqual(['end-0.0000,0.0000'])
+  })
+})

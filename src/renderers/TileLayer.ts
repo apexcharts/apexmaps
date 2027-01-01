@@ -24,8 +24,6 @@ import type { LonLat, TileCoord, TileOptions, TileRequest } from '../types'
 
 const DEFAULT_SUBDOMAINS = ['a', 'b', 'c']
 const DEFAULT_MAX_ZOOM = 19
-/** Spherical Mercator stops here: the latitude that makes the world square. */
-const MAX_LATITUDE = 85.0511287798066
 /**
  * How long a zoom has to rest before tiles are requested at its new level. A
  * wheel or a pinch passes through several levels on its way, and fetching each
@@ -224,17 +222,26 @@ export class TileLayer {
   /** Inclusive tile index range on screen at level `z`, or null for none. */
   private _range(z: number): [number, number, number, number] | null {
     const { width, height } = this.viewport
-    const nw = this.viewport.screenToLonLat([0, 0])
-    const se = this.viewport.screenToLonLat([width, height])
-    if (!nw || !se) return null
+    // Read off the world square rather than by inverting the screen's corners:
+    // d3 wraps a longitude past the world's edge round to the far side, so a
+    // corner just left of the map inverts to a longitude near its right edge.
+    // A world narrower than the plot, or any view across the antimeridian, then
+    // had its columns back to front and drew no tiles at all.
+    const square = this.viewport.worldSquare()
+    if (!square) return null
     const n = 2 ** z
-    const clamp = (i: number) => Math.max(0, Math.min(n - 1, Math.floor(i)))
-    const x0 = clamp(lonToTileX(nw[0], n))
-    const x1 = clamp(lonToTileX(se[0], n))
-    const y0 = clamp(latToTileY(nw[1], n))
-    const y1 = clamp(latToTileY(se[1], n))
+    const at = (screen: number, edge: number) => ((screen - edge) / square.size) * n
+    const fx0 = at(0, square.x)
+    const fx1 = at(width, square.x)
+    const fy0 = at(0, square.y)
+    const fy1 = at(height, square.y)
     // Panned clean off the world: nothing on screen has a tile.
-    if (se[0] <= -180 || nw[0] >= 180) return null
+    if (fx1 <= 0 || fx0 >= n || fy1 <= 0 || fy0 >= n) return null
+    const clamp = (i: number) => Math.max(0, Math.min(n - 1, i))
+    const x0 = clamp(Math.floor(fx0))
+    const x1 = clamp(Math.ceil(fx1) - 1)
+    const y0 = clamp(Math.floor(fy0))
+    const y1 = clamp(Math.ceil(fy1) - 1)
     if ((x1 - x0 + 1) * (y1 - y0 + 1) > MAX_TILES) return null
     return [x0, y0, x1, y1]
   }
@@ -357,15 +364,6 @@ export function fillTileUrl(options: TileOptions, { z, x, y }: TileCoord): strin
     .replace(/\{x\}/g, String(x))
     .replace(/\{y\}/g, String(y))
     .replace(/\{s\}/g, s)
-}
-
-function lonToTileX(lon: number, n: number): number {
-  return ((lon + 180) / 360) * n
-}
-
-function latToTileY(lat: number, n: number): number {
-  const phi = (Math.max(-MAX_LATITUDE, Math.min(MAX_LATITUDE, lat)) * Math.PI) / 180
-  return ((1 - Math.log(Math.tan(phi) + 1 / Math.cos(phi)) / Math.PI) / 2) * n
 }
 
 function tileXToLon(x: number, n: number): LonLat[0] {

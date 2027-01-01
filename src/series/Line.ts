@@ -23,6 +23,7 @@
 import { createScale, Scale } from '../scales/Scale'
 import { createSizeScale, SizeScale } from '../scales/SizeScale'
 import { Viewport } from '../geo/Viewport'
+import { projectVisible, routeAnchor } from '../geo/Placement'
 import type {
   LineDatum,
   LineSeriesOptions,
@@ -162,8 +163,13 @@ export class LineSeries {
 
       // Anchor tooltips at the middle vertex rather than an endpoint, which is
       // roughly where a reader's pointer is when they hover a long route.
-      const middle = item.path[Math.floor(item.path.length / 2)]
-      item.anchor = viewport.project(middle) ?? undefined
+      // Behind a globe's horizon the vertex has no place on screen, and a
+      // mirrored one would park the tooltip over the wrong side of the planet,
+      // so a route still partly drawn anchors where its stroke comes nearest
+      // the middle vertex instead (see `routeAnchor`).
+      item.anchor = item.d
+        ? (routeAnchor(viewport, item.path, Math.floor(item.path.length / 2)) ?? undefined)
+        : undefined
     }
   }
 
@@ -228,7 +234,7 @@ export class LineSeries {
       for (const lonLat of [item.path[0], item.path[item.path.length - 1]]) {
         const key = `${lonLat[0].toFixed(4)},${lonLat[1].toFixed(4)}`
         if (seen.has(key)) continue
-        const world = viewport.project(lonLat)
+        const world = projectVisible(viewport, lonLat)
         if (world) seen.set(key, world)
       }
     })

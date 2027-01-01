@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest'
-import { buildConfig, seriesDefaults } from '../src/core/Config'
+import { applyResponsive, buildConfig, passedOption, seriesDefaults } from '../src/core/Config'
 import type { Series } from '../src/types'
 
 /**
@@ -48,4 +48,42 @@ describe('per-series defaults', () => {
     expect(series.opacity).toBe(0.2)
     expect(series.stroke.width).toBe(4)
   })
+})
+
+/**
+ * Overlapping breakpoints: the narrowest matching rule has the last word.
+ *
+ * A phone rule and a tablet rule that both set `legend.position` both match a
+ * 400px container, and the phone rule is the one written for it. The rules
+ * used to be merged widest last, so the tablet layout won on every phone. The
+ * pair is the one `examples/theming.html` ships, tried in both orders because
+ * the docs promise the order they are declared in does not matter.
+ */
+describe('responsive', () => {
+  const phone = {
+    breakpoint: 560,
+    options: { legend: { position: 'bottom' }, dataLabels: { enabled: false } },
+  }
+  const tablet = { breakpoint: 900, options: { legend: { position: 'right' } } }
+
+  for (const [order, rules] of [
+    ['narrow first', [phone, tablet]],
+    ['wide first', [tablet, phone]],
+  ] as const) {
+    it(`lets the narrowest matching breakpoint win (${order})`, () => {
+      const options = { legend: { position: 'top' }, responsive: rules } as never
+      const at = (width: number) => applyResponsive(buildConfig(options), width)
+
+      expect(at(400).legend.position).toBe('bottom')
+      expect(at(400).dataLabels.enabled).toBe(false)
+
+      // Only the tablet rule matches here, and the phone rule's keys stay unset.
+      expect(at(700).legend.position).toBe('right')
+      expect(at(700).dataLabels.enabled).toBe(buildConfig(options).dataLabels.enabled)
+
+      expect(at(1000).legend.position).toBe('top')
+      expect(passedOption(options, 400, ['dataLabels', 'enabled'])).toBe(true)
+      expect(passedOption(options, 700, ['dataLabels', 'enabled'])).toBe(false)
+    })
+  }
 })

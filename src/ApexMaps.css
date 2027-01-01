@@ -59,11 +59,24 @@
      normal flow because `legend.position` is then a one-line change of axis or
      order instead of a DOM move, and the breadcrumb keeps its place in the tab
      order whichever side the legend lands on. Column by default, so the stack is
-     the same as it always was. */
+     the same as it always was. The column never wraps: a plot too tall for
+     a fixed-height container overflows downward like any block, where a
+     wrapping column opened a second one and put the legend (or, for a top
+     legend, the plot) beside the map, outside the container. */
   display: flex;
   flex-direction: column;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
   align-items: stretch;
+}
+
+/* A flex item's or a `1fr` grid track's minimum width is its content's, and a
+   fluid map's content is a plot sized in pixels from the last measure: the
+   container could grow, but never shrink back, and the map pushed its siblings
+   out of the layout. The map sets this class while its width is a percentage,
+   the one case where the plot follows the container rather than the other way
+   round. Zero specificity, so any `min-width` the page sets still wins. */
+:where(.apexmaps--fluid-width) {
+  min-width: 0;
 }
 
 /* The breadcrumb is "you are here", so it stays above everything whatever the
@@ -74,10 +87,12 @@
 }
 
 /* A side legend turns the root into a row. The breadcrumb takes a full line of
-   its own above both, which is where a reader looks for "you are here". */
+   its own above both, which is where a reader looks for "you are here", and
+   wrapping is what gives it that line. */
 .apexmaps--legend-left,
 .apexmaps--legend-right {
   flex-direction: row;
+  flex-wrap: wrap;
   align-items: flex-start;
 }
 
@@ -517,6 +532,18 @@
   max-width: 320px;
 }
 
+/* The width above is a percentage of the section, and a shrink-to-fit section
+   (a centred or end-aligned legend) sizes itself from its content first, which
+   here is only the title: the bar then resolved to the title's width, about
+   30px for "Index", with the tick labels printed over each other. So the
+   section is held open instead, as a percentage of the legend, whose width is
+   known. A minimum rather than a width, so a title longer than the bar still
+   widens the section as before, and a percentage, so it never asks for more
+   room than the legend has and never pushes a narrow container wider. */
+.apexmaps-legend-section--gradient {
+  min-width: min(320px, 100%);
+}
+
 .apexmaps-legend-gradient-track {
   position: relative;
   /* Room above the bar for the marker arrow and its value. */
@@ -613,6 +640,11 @@
   gap: 6px;
   width: auto;
   max-width: none;
+}
+
+/* A vertical bar runs down the column, so its section is as wide as its ink. */
+.apexmaps-legend--vertical .apexmaps-legend-section--gradient {
+  min-width: 0;
 }
 
 .apexmaps-legend--vertical .apexmaps-legend-gradient-track {

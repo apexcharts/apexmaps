@@ -98,6 +98,114 @@ describe('breaks', () => {
   })
 })
 
+/**
+ * Jenks on data with fewer distinct values than classes.
+ *
+ * Every variance is zero when values tie, so the optimiser had no reason to
+ * prefer one split over another and its backtrack walked off the front of the
+ * array: all-equal values threw from `render()`, and small integer counts put
+ * `undefined` among the breaks, one colour on every area and "0 to undefined" in
+ * the legend.
+ */
+describe('jenks with tied values', () => {
+  it('does not throw when every value is equal, and has one class', () => {
+    expect(() => jenksBreaks([42, 42, 42, 42, 42, 42], 5)).not.toThrow()
+    expect(jenksBreaks([42, 42, 42, 42, 42, 42], 5).breaks).toEqual([])
+  })
+
+  it('gives each distinct value its own class when there are fewer than asked for', () => {
+    const { breaks } = jenksBreaks([0, 0, 0, 1, 1, 2, 2, 3, 3], 7)
+    expect(breaks).toEqual([1, 2, 3])
+    expect(breaks.every(Number.isFinite)).toBe(true)
+  })
+
+  it('classifies all-equal values into one coloured class on jenks and naturalBreaks', () => {
+    for (const type of ['jenks', 'naturalBreaks'] as const) {
+      const values = [42, 42, 42, 42, 42, 42]
+      const scale = createScale(values, { type })
+      expect(scale.breaks).toEqual([])
+      for (const v of values) {
+        expect(scale.classIndex(v)).toBe(0)
+        expect(scale.color(v)).not.toBe(scale.nullColor)
+      }
+      const labels = scale.legendItems().map((i) => i.label)
+      expect(labels.join(' ')).not.toContain('undefined')
+    }
+  })
+
+  it('labels every class with numbers on low-cardinality counts', () => {
+    const scale = createScale([0, 0, 0, 1, 1, 2, 2, 3, 3], { type: 'jenks', classes: 7 })
+    expect(scale.breaks).toEqual([1, 2, 3])
+    expect(new Set([0, 1, 2, 3].map((v) => scale.color(v))).size).toBe(4)
+    expect(scale.counts).toEqual([3, 2, 2, 2])
+    expect(scale.legendItems().every((i) => !i.label.includes('undefined'))).toBe(true)
+  })
+
+  it('keeps zero-anchored classes aligned with their colours when a side runs out of values', () => {
+    // Both sides have one distinct value, so neither can give the other room and
+    // the requested five classes shrink to one per side.
+    const values = [-1, -1, -1, -1, 2, 2, 2, 2]
+    const scale = createScale(values, { type: 'jenks' })
+    expect(scale.breaks).toEqual([0])
+    expect(scale.breaks.every(Number.isFinite)).toBe(true)
+    expect(scale.colors).toHaveLength(2)
+    // Below zero takes the red half of the ramp, above it the blue half.
+    const [r1, , b1] = parseColor(scale.color(-1))!
+    const [r2, , b2] = parseColor(scale.color(2))!
+    expect(r1).toBeGreaterThan(b1)
+    expect(b2).toBeGreaterThan(r2)
+    expect(scale.classIndex(-1)).toBe(0)
+    expect(scale.classIndex(2)).toBe(1)
+  })
+})
+
+describe('log scale nice domain', () => {
+  it('rounds a log domain to powers of ten, never down to zero', () => {
+    expect(createScale([1, 10, 100, 1000, 10000], { type: 'log' }).domain).toEqual([1, 10000])
+    expect(createScale([3, 700], { type: 'log' }).domain).toEqual([1, 1000])
+    expect(createScale([0.02, 45], { type: 'log' }).domain).toEqual([0.01, 100])
+  })
+
+  it('starts the ramp at the smallest value, as nice: false does', () => {
+    const values = [1, 10, 100, 1000, 10000]
+    const nice = createScale(values, { type: 'log' })
+    const plain = createScale(values, { type: 'log', nice: false })
+    expect(nice.color(1)).toBe(plain.color(1))
+    expect(nice.legendItems()[0].label).toBe('1')
+  })
+
+  it('keeps a positive domain for a single positive value, and a real colour', () => {
+    const scale = createScale([50, 50, 50], { type: 'log' })
+    expect(scale.domain[0]).toBeGreaterThan(0)
+    expect(scale.domain[1]).toBeGreaterThan(scale.domain[0])
+    expect(scale.color(50)).toMatch(/^#[0-9a-f]{6}$/i)
+  })
+
+  it('gives all-equal values a real colour when the domain is not rounded', () => {
+    const scale = createScale([10, 10], { type: 'log', nice: false })
+    expect(scale.color(10)).toMatch(/^#[0-9a-f]{6}$/i)
+  })
+
+  /**
+   * Decades are only the fallback for a linear rounding that reaches zero. Data
+   * inside one decade rounded out to whole decades lands in a sliver of the
+   * ramp: [1000, 1200] became [1000, 10000], so every area took one of the
+   * palest few colours and the legend ran to a value no area had.
+   */
+  it('keeps the linear rounding for a narrow positive range', () => {
+    expect(createScale([1000, 1100, 1200], { type: 'log' }).domain).toEqual([1000, 1200])
+    expect(createScale([9, 11], { type: 'log' }).domain).toEqual([9, 11])
+    expect(createScale([50, 55, 60], { type: 'log' }).domain).toEqual([50, 60])
+
+    // The ends of the data reach the ends of the ramp, as they do with nice off.
+    const values = [1000, 1100, 1200]
+    const nice = createScale(values, { type: 'log' })
+    const plain = createScale(values, { type: 'log', nice: false })
+    expect(nice.color(1000)).toBe(plain.color(1000))
+    expect(nice.color(1200)).toBe(plain.color(1200))
+  })
+})
+
 describe('createScale', () => {
   const values = [1, 5, 10, 20, 50, 80, 95]
 

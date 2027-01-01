@@ -369,6 +369,8 @@ export class SvgRenderer {
           group.insertBefore(hit, group.firstChild)
         }
         hit.setAttribute('d', outline)
+        hit.setAttribute('data-index', String(feature.index))
+        hit.setAttribute('data-item', String(feature.index))
       }
 
       let path = this.pathsByKey.get(key)
@@ -386,6 +388,13 @@ export class SvgRenderer {
         this.pathsByKey.set(key, path)
         group.appendChild(path)
       }
+      // Written every pass, as `drawBins` does: a path is reused by key, and the
+      // same key sits at a different index once the geometry changes order (a
+      // hex layout toggle, a switch to another resolution of the same map). Left
+      // at the creation-time value, every event resolved through `data-item`
+      // would answer for whichever feature now holds the old index.
+      path.setAttribute('data-index', String(feature.index))
+      path.setAttribute('data-item', String(feature.index))
 
       const color = fill(feature)
       const spec = paint?.(feature) ?? null
@@ -530,6 +539,9 @@ export class SvgRenderer {
           group.appendChild(hit)
         }
         hit.setAttribute('d', spec.d)
+        // Every pass, not only at creation: a route keeps its key when the rows
+        // are reordered, and the hit path is what the pointer lands on.
+        hit.setAttribute('data-item', String(spec.item))
         hit.setAttribute('stroke-width', String(hitWidth))
         hit.setAttribute('vector-effect', 'non-scaling-stroke')
       }
@@ -550,6 +562,7 @@ export class SvgRenderer {
       }
 
       path.setAttribute('d', spec.d)
+      path.setAttribute('data-item', String(spec.item))
       path.setAttribute('stroke', spec.stroke)
       path.setAttribute('stroke-width', String(spec.width))
       path.setAttribute('vector-effect', 'non-scaling-stroke')
@@ -806,6 +819,9 @@ export class SvgRenderer {
       const [sx, sy] = this.viewport.worldToScreen(spec.world)
       this.symbolWorld.set(key, spec.world)
 
+      // Every pass, not only at creation: a bubble series is sorted by size, so
+      // an update that changes the values reorders the rows under the same keys.
+      circle.setAttribute('data-item', String(spec.item))
       circle.setAttribute('cx', String(sx))
       circle.setAttribute('cy', String(sy))
       circle.setAttribute('r', String(spec.radius))

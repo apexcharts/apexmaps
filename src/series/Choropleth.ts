@@ -18,7 +18,7 @@ import { resolveJoin } from '../data/Join'
 import { resolvePattern } from '../renderers/Paint'
 import { createScale, DARK_NULL_COLOR, Scale } from '../scales/Scale'
 import { colorScopeElement, withColorScope } from '../scales/Color'
-import { readNumber } from './accessors'
+import { formatValue, readCategory, readNumber } from './accessors'
 import type { JoinResult } from '../data/Join'
 import type { FeaturePaint } from '../renderers/Paint'
 import type {
@@ -71,7 +71,11 @@ export class ChoroplethSeries {
   /** Class indices muted via the legend. */
   readonly mutedClasses = new Set<number>()
   readonly join: JoinResult
-  readonly values: Map<number, number | null>
+  /**
+   * One value per feature index: a number, or on an ordinal scale the category
+   * as the data gives it (see `_computeValues`).
+   */
+  readonly values: Map<number, number | string | null>
   readonly scale: Scale
   /**
    * The map element in scope at construction. Pattern inks are worked out when a
@@ -134,11 +138,36 @@ export class ChoroplethSeries {
     }
   }
 
-  /** Resolve one numeric value per feature index, applying `normalizeBy`. */
-  private _computeValues(): Map<number, number | null> {
+  /** Whether the scale colours by category rather than by amount. */
+  private get ordinal(): boolean {
+    return this.config.scale?.type === 'ordinal'
+  }
+
+  /**
+   * Resolve one value per feature index, applying `normalizeBy`.
+   *
+   * An ordinal scale keeps each category as the data gives it. Read as numbers,
+   * category names were all no-data before the scale saw them, so a map of
+   * election winners drew every area grey with a legend of only "No data". A
+   * category is not an amount, so it is never divided by `normalizeBy`.
+   */
+  private _computeValues(): Map<number, number | string | null> {
     const { valueField = 'value', normalizeBy } = this.config
-    const out = new Map<number, number | null>()
+    const out = new Map<number, number | string | null>()
     let normalizeMisses = 0
+
+    if (this.ordinal) {
+      if (normalizeBy) {
+        this.warnings.push(
+          `normalizeBy "${normalizeBy}" does not apply to an ordinal scale, whose values are categories; it is ignored`,
+        )
+      }
+      for (const feature of this.geo.features) {
+        const datum = this.join.byFeatureIndex.get(feature.index)
+        out.set(feature.index, datum == null ? null : readCategory(datum, valueField))
+      }
+      return out
+    }
 
     for (const feature of this.geo.features) {
       const datum = this.join.byFeatureIndex.get(feature.index)
@@ -174,8 +203,17 @@ export class ChoroplethSeries {
     return out
   }
 
+  /**
+   * The feature's value, or null for no data.
+   *
+   * On an ordinal scale this is the category, which may be a string. The value
+   * types the callbacks and events declare say `number | null`, because every
+   * other scale reads amounts and widening them would break pages that do
+   * arithmetic on the value, so the category is passed through under that type
+   * rather than being dropped: a page colouring by category gets its category.
+   */
   valueFor(feature: NormalizedFeature): number | null {
-    return this.values.get(feature.index) ?? null
+    return (this.values.get(feature.index) ?? null) as number | null
   }
 
   datumFor(feature: NormalizedFeature): unknown {
@@ -272,7 +310,8 @@ export class ChoroplethSeries {
    */
   legendTitle(): string | undefined {
     const name = this.config.name
-    if (!this.config.normalizeBy) return name
+    // An ordinal scale ignores normalizeBy, so its title must not claim a rate.
+    if (!this.config.normalizeBy || this.ordinal) return name
     const per = `per ${this.config.normalizeBy}`
     return name ? `${name} (${per})` : per
   }
@@ -334,10 +373,12 @@ export class ChoroplethSeries {
     feature: NormalizedFeature,
     { name, format }: { name: string; format: (value: number) => string },
   ): string {
-    const value = this.valueFor(feature)
+    const value = this.values.get(feature.index) ?? null
     if (value == null) return `${name}, ${this.config.scale?.nullLabel ?? this.noData ?? 'no data'}`
     const label = this.legendTitle() ?? 'value'
-    return `${name}, ${label} ${format(value)}`
+    // A category goes through the format as the tooltip's does (see
+    // `formatValue`), and stays as written when the format only reads numbers.
+    return `${name}, ${label} ${formatValue(value, format)}`
   }
 
   /**
@@ -349,7 +390,7 @@ export class ChoroplethSeries {
    */
   advise(): string[] {
     const notes: string[] = []
-    const values = [...this.values.values()].filter((v): v is number => v != null)
+    const values = [...this.values.values()].filter((v): v is number => typeof v === 'number')
     if (!values.length) return notes
 
     const looksLikeCounts =

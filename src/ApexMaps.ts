@@ -26,6 +26,7 @@ import { buildConfig, applyResponsive, merge, mergeOptions, passedOption } from 
 import { resolveTheme, THEME_DEFAULTS } from './core/Theme'
 import type { MapTheme } from './core/Theme'
 import { A11y } from './core/A11y'
+import type { A11yStop } from './core/A11y'
 import type { PremiumFeature } from './core/premium'
 import {
   resolveMap,
@@ -61,6 +62,7 @@ import { LayoutMorph } from './renderers/LayoutMorph'
 import type { MorphPair } from './renderers/LayoutMorph'
 import {
   serializeSvg,
+  embedImages,
   rasterize,
   download,
   inheritedBackground,
@@ -70,6 +72,7 @@ import type { ExportOptions } from './export/Exporter'
 import { ChoroplethSeries } from './series/Choropleth'
 import { BubbleSeries } from './series/Bubble'
 import { MarkerSeries } from './series/Marker'
+import { markKeyOf } from './series/keys'
 import { ArcSeries } from './series/Arc'
 import { LineSeries } from './series/Line'
 import { HexbinSeries } from './series/Hexbin'
@@ -92,7 +95,15 @@ import type { SelectBox, SelectBoxPhase } from './interaction/ZoomPan'
 import { GlobeRotation } from './interaction/GlobeRotation'
 import { registerPalette, listPalettes, getPalette } from './scales/Palettes'
 import type { Palette } from './scales/Palettes'
-import { html, remove, resolveSize, pointerPosition, hasDom } from './utils/dom'
+import {
+  html,
+  remove,
+  resolveSize,
+  measureLength,
+  outerHeight,
+  pointerPosition,
+  hasDom,
+} from './utils/dom'
 import { FLOW_BUDGET, motionBudget, prefersReducedMotion, resolveSpeed } from './utils/motion'
 import { clearColorCache, darken, withColorScope } from './scales/Color'
 import { formatNumber } from './scales/Scale'
@@ -165,6 +176,19 @@ const LEVEL_REVEAL_SPREAD = 180
  */
 const DEFAULT_LEGEND_WIDTH = 180
 
+/** A CSS length relative to the window: `vw`, `vh`, `vi`, `vb`, `vmin`, `vmax`, and `svh` and the like. */
+const VIEWPORT_UNIT = /[\dsld]v(?:w|h|i|b|min|max)\b/i
+
+/**
+ * How far a finger may travel, in pixels, and still be tapping. The same slop
+ * ZoomPan uses to tell a drag from a click, so a touch ends its tooltip exactly
+ * when ZoomPan stops treating it as a click.
+ */
+const TAP_SLOP = 4
+
+/** What the plot listens to for touch hovers; see `_handleTouchPointer`. */
+const TOUCH_EVENTS = ['pointerdown', 'pointermove', 'pointerup', 'pointercancel'] as const
+
 /** The licensed feature set, and why each member is on it, lives in `core/premium`. */
 
 /** A screen-space box, as `[[x0, y0], [x1, y1]]`. */
@@ -186,6 +210,21 @@ type FeatureSeries = ChoroplethSeries | BaseFeatures
 function isFeatureSeries(series: AnySeries): series is FeatureSeries {
   return series.kind === 'features'
 }
+
+/** The series whose rows are marks a reader can walk to one by one: points and routes. */
+type ItemSeries = BubbleSeries | MarkerSeries | ArcSeries | LineSeries
+
+function isItemSeries(series: AnySeries): series is ItemSeries {
+  return (
+    series instanceof BubbleSeries ||
+    series instanceof MarkerSeries ||
+    series instanceof ArcSeries ||
+    series instanceof LineSeries
+  )
+}
+
+/** A keyboard stop on one bubble, marker or route. */
+type ItemStop = Extract<A11yStop, { kind: 'item' }>
 
 /** A resolved mark, uniform across series types, for events and tooltips. */
 interface ResolvedMark {
@@ -277,6 +316,41 @@ class ApexMaps extends BaseChart {
    */
   private _destroyed = false
 
+  /**
+   * Which geometry request is the current one. Bumped by every request that is
+   * going to replace the geometry (`render()`, a map change through
+   * `updateOptions`), and compared after the await.
+   *
+   * Two loads can be in flight at once: a map picker clicked twice, or a wrapper
+   * pushing new options while the first render is still fetching. `resolveMap`
+   * dedupes loads of one id but says nothing about the order of two different
+   * ones, so without this whichever response happened to arrive last was drawn,
+   * and the map showed one geography while `config.geo.map` named another.
+   */
+  private _geoLoad = 0
+
+  /**
+   * The `_geoLoad` token of the map change through `updateOptions` still
+   * waiting on its geometry, or 0 when none is. A token rather than a count of
+   * loads in flight, because only the current one matters: a superseded load
+   * will never be drawn, and counting it kept drilldown switched off on the map
+   * that replaced it until the stale request settled, or for good if it hung.
+   */
+  private _mapChangeLoading = 0
+
+  /** The last `render()`, handed back by an `updateOptions` that lands during it. */
+  private _rendering: Promise<this> | null = null
+
+  /**
+   * Counts `render()` calls, so an older one still loading can tell that a newer
+   * one has taken over. Both share `_geoLoad`, and each would otherwise keep
+   * bumping the token the other is waiting on: with cached geometry that settles
+   * in a microtask, two overlapping renders cancelled each other forever and
+   * starved the page. Only the newest render reloads; an older one hands its
+   * caller the newer one's promise instead.
+   */
+  private _renderCall = 0
+
   /** Releases this map's use of the injected stylesheet. */
   private _releaseCss: (() => void) | null = null
 
@@ -336,11 +410,28 @@ class ApexMaps extends BaseChart {
    */
   private readonly _premiumInvoked = new Set<PremiumFeature>()
   private _resizeObserver: ResizeObserver | null = null
+  /** Set while a size in viewport units is being kept in step with the window. */
+  private _onWindowResize: (() => void) | null = null
+  /** Axes whose unreadable `chart` size has been warned about, once each. */
+  private readonly _warnedSize = new Set<'width' | 'height'>()
+  /**
+   * The width `responsive` breakpoints were matched against at the last measure
+   * (see `_breakpointWidth`), kept so an update between measures resolves its
+   * rules the way the last measure did. Zero until the first measure, which
+   * matches every breakpoint, as the unmeasured viewport's width always did.
+   */
+  private _matchedWidth = 0
   private _renderRaf: number | null = null
   private _resizeRaf: number | null = null
   private _rotateRaf: number | null = null
   /** The rotation the map opened at, which `resetView` returns a globe to. */
   private _initialRotation: Rotation = [0, 0, 0]
+  /**
+   * What the projection was fitted to: the sphere, a `geo.view.fit` box, or the
+   * data. The opening view is the identity camera over this, and `resetView`
+   * measures it again when asked for a different padding.
+   */
+  private _fitTarget: unknown = null
   private _enterTimer: ReturnType<typeof setTimeout> | null = null
   private _attribution: HTMLElement | null = null
   /** `geo.tiles`. Built with the renderer, empty until a URL is configured. */
@@ -374,6 +465,24 @@ class ApexMaps extends BaseChart {
    */
   private _proximity: { seriesId: string; markKey: string | number } | null = null
 
+  /**
+   * Whether the legend's muted classes are held back from the series because
+   * the legend is hidden. See `_syncLegendMutePause`.
+   */
+  private _mutesPaused = false
+
+  /**
+   * Whether the current hover was made by a touch pointer. A finger gets no
+   * pointerout that means "left", so such a hover stays until the reader does
+   * something else; see `_handleTouchPointer`.
+   */
+  private _touchHover = false
+  /** The touch currently down: where it last was and how far it has moved. */
+  private _touch: { last: ScreenPoint; travel: number } | null = null
+  /** Whether the last pointer to go down on the plot was a finger. */
+  private _touchInput = false
+  private readonly _onTouchPointer: (event: Event) => void
+
   constructor(element: HTMLElement, options: ApexMapsOptions = {}) {
     super(element)
     if (!element) throw new TypeError('ApexMaps: a container element is required')
@@ -390,6 +499,7 @@ class ApexMaps extends BaseChart {
     this._onSurfacePointerMove = this._handleSurfacePointerMove.bind(this)
     this._onSurfacePointerLeave = this._handleSurfacePointerLeave.bind(this)
     this._onSurfaceClick = this._handleSurfaceClick.bind(this)
+    this._onTouchPointer = this._handleTouchPointer.bind(this)
 
     // No `group` is recorded here on purpose: link groups are read from each
     // peer's live config at broadcast time, so one set through `updateOptions`
@@ -400,13 +510,22 @@ class ApexMaps extends BaseChart {
   // --- lifecycle ------------------------------------------------------------
 
   /** Build and draw. Async because geometry may be a URL or a lazy pack. */
-  async render(): Promise<this> {
+  render(): Promise<this> {
+    // Kept so an `updateOptions` that arrives while this is still loading can
+    // hand the caller this same promise: the render is what will draw it.
+    const rendering = this._render()
+    this._rendering = rendering
+    return rendering
+  }
+
+  private async _render(): Promise<this> {
     if (!hasDom()) {
       // SSR: importing and constructing must not throw. Rendering is a no-op until
       // the component hydrates.
       return this
     }
     if (this._destroyed) return this
+    const call = ++this._renderCall
 
     this._mountShell()
     this._measure()
@@ -418,9 +537,34 @@ class ApexMaps extends BaseChart {
     this._geometryPending = true
     let resolved: Awaited<ReturnType<typeof resolveMap>>
     try {
-      resolved = await resolveMap(this._mapSource())
+      // Loaded again whenever `updateOptions` changed the map while this load was
+      // on the way, so the tail below draws the geometry the config names now,
+      // not the geometry it named when render() was called. One tail either way,
+      // so interaction, the observer and 'rendered' still happen exactly once.
+      // A newer render() that took over while this one loaded owns the reload
+      // and the tail, and its promise is the one that settles when the map is
+      // drawn, so the caller of this one gets that promise, success or not.
+      const newer = () => (!this._destroyed && call !== this._renderCall ? this._rendering : null)
+      for (;;) {
+        const token = ++this._geoLoad
+        try {
+          resolved = await resolveMap(this._mapSource())
+        } catch (error) {
+          const handover = newer()
+          if (handover) return handover
+          // A load that failed after something newer replaced it is not this
+          // map's failure any more: the newer request decides the outcome.
+          if (this._destroyed || token === this._geoLoad) throw error
+          continue
+        }
+        const handover = newer()
+        if (handover) return handover
+        if (this._destroyed || token === this._geoLoad) break
+      }
     } finally {
-      this._geometryPending = false
+      // Only the newest render speaks for the pending geometry; an older one
+      // bowing out must not clear the flag while the newer one still loads.
+      if (call === this._renderCall) this._geometryPending = false
     }
 
     // destroy() may have run while the geometry loaded (a fast unmount, React
@@ -439,6 +583,7 @@ class ApexMaps extends BaseChart {
     this._buildViewport()
     this._buildSeries()
     this._draw()
+    this._fitDrawnLegend()
     this._entrance()
     this._attachInteraction()
     this._observeResize()
@@ -542,7 +687,8 @@ class ApexMaps extends BaseChart {
     this.legend = new Legend({
       container: this.element,
       options: this.config.legend,
-      onToggle: (classIndex, _muted, seriesIndex) => this._onLegendToggle(classIndex, seriesIndex),
+      onToggle: (classIndex, muted, seriesIndex) =>
+        this._onLegendToggle(classIndex, seriesIndex, muted),
     })
     this.tooltip = new Tooltip({
       container: this.plot,
@@ -571,26 +717,81 @@ class ApexMaps extends BaseChart {
       container: this.element,
       options: this.config.a11y,
       access: () => ({
-        features: this.geo?.features ?? [],
-        describe: (f) => this._describeFeature(f),
-        focus: (f) => this._focusFeature(f),
-        select: (f) => this._activateFeature(f),
+        describe: (stop) =>
+          stop.kind === 'feature' ? this._describeFeature(stop.feature) : this._describeItem(stop),
+        focus: (stop) =>
+          stop.kind === 'feature' ? this._focusFeature(stop.feature) : this._focusItem(stop),
+        select: (stop) =>
+          stop.kind === 'feature' ? this._activateFeature(stop.feature) : this._activateItem(stop),
       }),
     })
   }
 
   private _measure(): void {
+    // Responsive overrides resolve first, against the container, so a legend
+    // position or a label threshold can differ on mobile and the plot below is
+    // sized for the legend the rules chose, not the one the last measure had.
+    this.config = this._resolveConfig(true)
+    // On its new side before anything is read off the page: a top or bottom row
+    // is measured in the column the root lays it out in.
+    this._applyLegendLayout()
     const { width, height } = this._plotSize()
 
-    // Responsive overrides resolve against the measured width, so a legend
-    // position or a label threshold can differ on mobile.
-    this.config = applyResponsive(buildConfig(this.userOptions), width)
     this.viewport.resize(width, height)
     if (this.plot) {
       this.plot.style.width = `${width}px`
       this.plot.style.height = `${height}px`
     }
-    this._applyLegendLayout()
+    // A flex item's or a `1fr` grid track's minimum width is its content's, and
+    // that is the pixel plot from the last measure, so a fluid map could grow
+    // with its container but never shrink again (see `ApexMaps.css`). Only a
+    // width that is a share of the container lets go of it: a fixed one keeps
+    // its minimum, as any fixed-size content does.
+    const fluidWidth = this.config.chart.width
+    this.element.classList.toggle(
+      'apexmaps--fluid-width',
+      typeof fluidWidth === 'string' && fluidWidth.includes('%'),
+    )
+  }
+
+  /**
+   * The options with the `responsive` rules for the current width merged in.
+   *
+   * Only a measure matches the rules afresh. Any other update (new data, a new
+   * colour) reuses the width the last measure matched, so it resolves the same
+   * rules the plot on screen was sized for, rather than rules for a width the
+   * map has not been laid out at yet. An update that changes the size relayouts,
+   * and that measures.
+   *
+   * @param remeasure Match against the container as it is now.
+   */
+  private _resolveConfig(remeasure = false): ResolvedOptions {
+    const base = buildConfig(this.userOptions)
+    if (remeasure) this._matchedWidth = this._breakpointWidth(base)
+    return applyResponsive(base, this._matchedWidth)
+  }
+
+  /**
+   * The width `responsive` breakpoints are matched against: `chart.width` as
+   * the page set it, resolved against the whole container, before a side
+   * legend takes its column out.
+   *
+   * It has to be a width no rule can change. The plot's width is what is left
+   * beside a side legend, and a side legend is what rules set, so matched
+   * against the plot a rule decided the width it was matched on. With the
+   * phone (560, legend at the bottom) and tablet (900, legend at the side)
+   * pair, a 700px container put the legend at the side, the 520px plot beside
+   * it matched the phone rule, which put the legend back underneath, where the
+   * 700px plot matched only the tablet rule again: a relayout loop the
+   * ResizeObserver kept turning about 120 times a second. Read from the options
+   * without the rules for the same reason, since a rule can set `chart.width`
+   * too. For a percentage width this is the container's width; a width in
+   * pixels is the map's own, so it keeps matching as it always has.
+   */
+  private _breakpointWidth(base: ResolvedOptions): number {
+    // The room `_plotSize` starts from, before it takes any legend column out.
+    const room = Math.max(1, this.element.getBoundingClientRect().width || 0)
+    return Math.max(1, Math.floor(this._chartSize('width', room, 600, base.chart.width)))
   }
 
   /**
@@ -605,13 +806,115 @@ class ApexMaps extends BaseChart {
    * `flex-wrap` answers by moving the legend onto a line of its own.
    */
   private _plotSize(): { width: number; height: number } {
-    const { chart } = this.config
     const rect = this.element.getBoundingClientRect()
     const available = Math.max(1, (rect.width || 0) - this._reservedLegendWidth())
+    // Rounded to a thousandth first: layout units are fractions of a pixel, and
+    // subtracting them in floating point can land a hair under a whole number,
+    // which the floor below would turn into a pixel off the plot on every pass.
+    const room = Math.max(
+      0,
+      Math.round(((rect.height || 0) - this._reservedHeight()) * 1000) / 1000,
+    )
     return {
-      width: Math.max(1, Math.floor(resolveSize(chart.width, available, 600))),
-      height: Math.max(1, Math.floor(resolveSize(chart.height, rect.height || 0, 400))),
+      width: Math.max(1, Math.floor(this._chartSize('width', available, 600))),
+      height: Math.max(1, Math.floor(this._chartSize('height', room, 400))),
     }
+  }
+
+  /**
+   * `chart.width` or `chart.height` in pixels, given the room the container
+   * leaves for the plot along that axis.
+   *
+   * A unit only the browser can resolve (`vh`, `rem`, `calc()`) is laid out in a
+   * probe inside the container, so an `em` means the map's own font size and a
+   * percentage inside `calc()` is a share of `room`, as a bare one is.
+   */
+  private _chartSize(
+    axis: 'width' | 'height',
+    room: number,
+    fallback: number,
+    value = this.config.chart[axis],
+  ): number {
+    return resolveSize(value, room, fallback, (css) => {
+      const size = measureLength(this.element, axis, css, room)
+      // NaN is the browser refusing the value outright. A size that is CSS but
+      // measures 0 is a container with no box yet (a hidden tab), which a later
+      // resize sorts out, so that one is not worth a warning.
+      if (Number.isNaN(size) && !this._warnedSize.has(axis) && this._isDebug()) {
+        this._warnedSize.add(axis)
+        console.warn(
+          `ApexMaps: chart.${axis} "${css}" is not a CSS length the browser can lay out, so the ` +
+            `plot uses the default ${axis} of ${fallback}px. Use a number of pixels or a CSS length ` +
+            `such as '100%', '50vh' or 'calc(100vh - 80px)'.`,
+        )
+      }
+      return size
+    })
+  }
+
+  /**
+   * Height the rows above and below the plot take from the container: the
+   * breadcrumb, and a legend at the top or bottom. A side legend takes width
+   * instead (see `_reservedLegendWidth`).
+   *
+   * Only a percentage height is a share of what is left, because only a
+   * percentage is a share of the container at all; a length in any other unit
+   * is the plot's own. A `'100%'` map used to take the whole container for the
+   * plot and put the legend row after it, past the edge of a fixed-height card.
+   *
+   * Read from the DOM, so a legend that has not drawn yet takes no room. That
+   * is why `render` measures once more after its first draw.
+   */
+  private _reservedHeight(): number {
+    const { chart, legend } = this.config
+    if (typeof chart.height !== 'string' || !chart.height.includes('%')) return 0
+    const side = legend.position === 'left' || legend.position === 'right'
+    const legendRow = legend.show === false || side ? null : this.legend?.el
+    return (
+      outerHeight(this.element.querySelector(':scope > .apexmaps-breadcrumb')) +
+      outerHeight(legendRow)
+    )
+  }
+
+  /**
+   * Measure again now that the legend has drawn, if its row changed the plot's
+   * height.
+   *
+   * The first measure runs before the legend has anything in it (its rows come
+   * from the scales, and a hexbin's scale exists only once its lattice has been
+   * drawn), so a percentage height is first worked out as if the legend took
+   * no room. Done here, before the first paint and the entrance, rather than left
+   * to the resize path: the map never shows at a size it is about to leave, and
+   * nothing emits `resized` for a size the reader never saw.
+   */
+  private _fitDrawnLegend(): void {
+    if (this._plotSize().height === this.viewport.height) return
+    // The second draw would repeat the first one's notes word for word.
+    const warnings = this.warnings.length
+    this._measure()
+    this.labels?.destroy()
+    this.annotations?.destroy()
+    this._buildViewport()
+    this._reprojectSeries()
+    this._draw()
+    this.warnings.length = warnings
+  }
+
+  /**
+   * Relayout if the rows above and below the plot no longer leave it the height
+   * it has. For the updates that draw without measuring: a legend shown or
+   * hidden, a breadcrumb gone with the drill trail, or new data that gives the
+   * legend a second line. Only a percentage height is a share of what those
+   * rows leave (see `_reservedHeight`), so any other map skips the read.
+   */
+  private _reconcileHeight(): void {
+    const { height } = this.config.chart
+    if (!this.rendered || typeof height !== 'string' || !height.includes('%')) return
+    if (this._plotSize().height === this.viewport.height) return
+    // The draw just done has said everything the redraw would say again.
+    const warnings = this.warnings.length
+    this._relayout()
+    this.warnings.length = warnings
   }
 
   /** Column width a left or right legend claims, and zero for top or bottom. */
@@ -678,23 +981,33 @@ class ApexMaps extends BaseChart {
     this.viewport.setProjection(projection)
     // What `resetView` returns a spun globe to. Read after `setProjection`, so it
     // reflects what the projection actually took rather than what the spec said.
-    this._initialRotation = this.viewport.rotation
-    // Before the fit, not after: the fit measures projected geometry, so a
-    // rotation applied afterwards would leave the map framed for a sphere in a
-    // different orientation.
-    if (keepRotation) this.viewport.setRotation(keepRotation)
+    // A resize keeps the one the map opened at, which `_turnToward` may have
+    // chosen and a resize does not choose again.
+    if (!keepRotation) this._initialRotation = this.viewport.rotation
+    // A resize fits under the rotation the map opened at, not the reader's
+    // spin, and puts the spin back afterwards. The fit is what the identity
+    // camera shows, and the identity camera is what `resetView` returns to, so
+    // a fit made under the spin framed some other view of the sphere and reset
+    // after a resize landed the data off screen. It is also the only fit that
+    // is sure to find the data: spun away from it, a globe clips it all and the
+    // fit has nothing to measure. The reader's view survives either way,
+    // because `_relayout` re-centres the camera on where they were.
+    if (keepRotation) this.viewport.setRotation(this._initialRotation)
 
     const fit = grid
       ? (recommended.bounds ?? 'data')
       : (asked.view?.fit ?? recommended.bounds ?? geo.view?.fit ?? 'data')
     const padding = (geo.view?.padding ?? 16) as Padding
-    if (fit === 'world') {
-      this.viewport.fit({ type: 'Sphere' }, padding)
-    } else if (Array.isArray(fit) && fit.length === 4) {
-      this.viewport.fit(bboxToPolygon(fit), padding)
-    } else {
-      this.viewport.fit(this.geo.collection, padding)
-    }
+    const target =
+      fit === 'world'
+        ? { type: 'Sphere' as const }
+        : Array.isArray(fit) && fit.length === 4
+          ? bboxToPolygon(fit)
+          : this.geo.collection
+    if (!keepRotation && fit !== 'world') this._turnToward(target, projection, fit)
+    this._fitTarget = target
+    this.viewport.fit(target, padding)
+    if (keepRotation) this.viewport.setRotation(keepRotation)
 
     this._rebuildAnchors()
 
@@ -869,10 +1182,21 @@ class ApexMaps extends BaseChart {
 
   private _buildSeries(): void {
     if (!this.geo) return
+    // A touch hover stays up after its tap until the reader does something else
+    // (see `_handleTouchPointer`), and a camera move is only one of those. New
+    // data, a new map and a level entered without animating move no camera, yet
+    // the mark it names may not exist in what is built next and its tooltip
+    // quotes the old value. Every one of them rebuilds the series here. A mouse
+    // hover needs nothing: the pointer is still over an element, and leaving it
+    // says so.
+    if (this._touchHover) this._clearHover()
     // Series ids are positional, so dropping a series shifts the next one into
     // its id. Tracking the kind too means a bubble replaced by an arc under the
     // same id has its stale marks cleared rather than left orphaned on screen.
     const previousKinds = new Map(this.renderTargets.map((s) => [s.id, s.kind]))
+    // What each legend class of the outgoing series stood for, read before they
+    // are replaced, so the reader's mutes can follow it (see `_restoreLegendMutes`).
+    const previousClasses = new Map(this.series.map((s) => [s.index, legendClassesOf(s)]))
     this.series = []
 
     const geo = this.geo
@@ -929,6 +1253,120 @@ class ApexMaps extends BaseChart {
         this.renderer?.clearSeries(`${id}-ends`)
       }
     }
+
+    this._restoreLegendMutes(previousClasses)
+  }
+
+  /**
+   * Carry the classes the reader switched off onto the series just built.
+   *
+   * The legend outlives a rebuild and keeps its muted classes, so its buttons
+   * still say "hidden" after `updateSeries`, `updateOptions` or a drill. The
+   * series are new instances with nothing muted, so without this the map
+   * painted every class again under a legend saying otherwise, and the next
+   * click on that button did the opposite of what it showed. Keeping the
+   * reader's choice, rather than clearing the legend, is what suits a live
+   * dashboard: a data poll every few seconds should not undo a click.
+   *
+   * A series that changed type, or is gone, takes its muted classes with it,
+   * because class 2 of a bubble colour scale says nothing about class 2 of the
+   * choropleth that replaced it. The type, not the kind: an arc and a line are
+   * both drawn as paths, and their scales are no more related than those two.
+   *
+   * Classes that are categories (a marker's `colorBy`, any ordinal scale) are
+   * carried by category, not by number. Categories are numbered in the order
+   * the data first shows them, so a poll returning the same rows in another
+   * order renumbers them, and restored by number the mute moved onto a
+   * category the reader never touched: the map hid the one they left on and
+   * showed the one they switched off. The legend's buttons are renumbered with
+   * them. A class the new series cannot mute (a category that no longer
+   * exists) is dropped from the legend too, so the two never disagree.
+   *
+   * While the legend is hidden the classes are carried but not applied: the
+   * series are built with everything showing, and `_syncLegendMutePause` applies
+   * them when the legend comes back.
+   */
+  private _restoreLegendMutes(previous: Map<number, LegendClasses>): void {
+    // The series were just built with nothing muted, which is what a hidden
+    // legend asks for, and is what a legend with no mutes has too.
+    this._mutesPaused = this.config.legend?.show === false
+    const muted = this.legend?.muted
+    if (!muted?.size) return
+    const byIndex = new Map(this.series.map((s) => [s.index, s]))
+    for (const [index, classes] of muted) {
+      const series = byIndex.get(index)
+      const before = previous.get(index)
+      const now = series && legendClassesOf(series)
+      if (!series || !now || !before || before.type !== now.type) {
+        muted.delete(index)
+        continue
+      }
+      if (before.categories && now.categories) {
+        const named = [...classes].map((i) => before.categories?.[i])
+        classes.clear()
+        for (const category of named) {
+          const i = category == null ? -1 : now.categories.indexOf(category)
+          if (i !== -1) classes.add(i)
+        }
+      } else if (before.categories || now.categories) {
+        // Categories on one side and amounts on the other: nothing carries over.
+        classes.clear()
+      }
+      if (this._mutesPaused) continue
+      this._applyMutes(series, classes)
+    }
+  }
+
+  /**
+   * Mute `classes` on a series that has none muted. A class it cannot mute is
+   * dropped from the legend's record, so the two never disagree.
+   */
+  private _applyMutes(series: AnySeries, classes: Set<number>): void {
+    for (const classIndex of classes) {
+      if (series.toggleClass(classIndex)) continue
+      // A hexbin has no colour scale until its first draw has binned the
+      // points, so it cannot answer yet. Its classes are kept by index.
+      if (series instanceof HexbinSeries) series.mutedClasses.add(classIndex)
+      else classes.delete(classIndex)
+    }
+  }
+
+  /**
+   * Hold the reader's muted classes back while the legend is hidden, and put
+   * them back when it returns.
+   *
+   * A class muted on a wide screen and then hidden with the legend (a
+   * responsive rule for a phone, or `updateOptions`) left grey regions with
+   * nothing on screen to say why or to switch them back on. Clearing the mutes
+   * would fix that at the cost of the reader's choice, which a rotation back
+   * to landscape should not cost them. So the series show every class while
+   * the legend is hidden, and the legend keeps its record, so the same classes
+   * are muted again, and its buttons say so, when it is shown.
+   *
+   * Runs before every draw, after the component options are synced, so the
+   * geometry drawn next already matches.
+   */
+  private _syncLegendMutePause(): void {
+    const hidden = this.config.legend?.show === false
+    if (hidden === this._mutesPaused) return
+    this._mutesPaused = hidden
+    const muted = this.legend?.muted
+    if (!muted?.size) return
+    const byIndex = new Map(this.series.map((s) => [s.index, s]))
+    for (const [index, classes] of muted) {
+      const series = byIndex.get(index)
+      if (!series) continue
+      if (!hidden) {
+        this._applyMutes(series, classes)
+        continue
+      }
+      for (const classIndex of classes) {
+        // Toggle to "showing", not blindly: a class the series could not mute
+        // (a hexbin before its first bin) toggles on, and back off again.
+        if (series.toggleClass(classIndex)) series.toggleClass(classIndex)
+      }
+      if (series instanceof HexbinSeries) series.mutedClasses.clear()
+    }
   }
 
   // --- drawing --------------------------------------------------------------
@@ -940,6 +1378,7 @@ class ApexMaps extends BaseChart {
     // browser can read resolve inside this map (see `_buildSeries`).
     withColorScope(this.element, () => {
       this._syncComponentOptions()
+      this._syncLegendMutePause()
       this._applyMotionVars()
       this._drawBaseLayers()
       this._drawTiles()
@@ -1199,7 +1638,8 @@ class ApexMaps extends BaseChart {
         world: anchor.world,
         // Bigger features and larger values win when labels collide, which keeps
         // the surviving labels the informative ones.
-        priority: anchor.area + (value == null ? 0 : Math.abs(value)) * 1e-6,
+        // A category (an ordinal series) is no amount: area alone decides.
+        priority: anchor.area + (typeof value === 'number' ? Math.abs(value) : 0) * 1e-6,
         featureArea: anchor.area,
         key: feature.key,
         fill: fillSeries?.fillFor(feature),
@@ -1312,7 +1752,10 @@ class ApexMaps extends BaseChart {
     const values = primary instanceof ChoroplethSeries ? [...primary.values.values()] : []
     const withValues = values.filter((v) => v != null)
 
-    const featureSeries = primary?.kind === 'features' ? primary : undefined
+    // Categories have no range and no highest: an ordinal scale's domain is its
+    // category indices, and sorting names by value ranked them arbitrarily.
+    const ordinal = primary instanceof ChoroplethSeries && primary.scale.isOrdinal
+    const featureSeries = primary?.kind === 'features' && !ordinal ? primary : undefined
     const extremes = this.geo.features
       .map((f) => ({
         name: Tooltip.defaultTitle(f),
@@ -1322,20 +1765,30 @@ class ApexMaps extends BaseChart {
       .sort((a, b) => b.value - a.value)
       .slice(0, 3)
 
+    // The bubbles, markers and routes a reader can walk to. With no series of
+    // regions at all, the first of them is what the map is about: `primary` is
+    // then the automatic basemap, drawn only so the points have a coastline, and
+    // describing it gave "Choropleth map of 177 areas" for a map of twelve cities.
+    const itemSeries = this.series.filter(isItemSeries)
+    const itemData = this.series.some((s) => s.kind === 'features') ? undefined : itemSeries[0]
+
     const description =
       this.config.a11y.description === 'auto'
-        ? A11y.describe({
-            type: this.config.chart.type ?? 'choropleth',
-            featureCount: this.geo.features.length,
-            seriesName: primary?.legendTitle(),
-            domain: primary instanceof ChoroplethSeries ? primary.scale.domain : undefined,
-            extremes,
-            classDescription:
-              primary instanceof ChoroplethSeries
-                ? Legend.describe(primary.legendItems())
-                : undefined,
-            noDataCount: values.length - withValues.length,
-          })
+        ? itemData
+          ? this._describeItemSeries(itemData)
+          : A11y.describe({
+              type: this.config.chart.type ?? 'choropleth',
+              featureCount: this.geo.features.length,
+              seriesName: primary?.legendTitle(),
+              domain:
+                primary instanceof ChoroplethSeries && !ordinal ? primary.scale.domain : undefined,
+              extremes,
+              classDescription:
+                primary instanceof ChoroplethSeries
+                  ? Legend.describe(primary.legendItems())
+                  : undefined,
+              noDataCount: values.length - withValues.length,
+            })
         : (this.config.a11y.description ?? '')
 
     const label = this.config.a11y.label ?? description.split('.')[0]
@@ -1349,7 +1802,20 @@ class ApexMaps extends BaseChart {
       // generic one: it describes a level the reader has already left.
       this.a11y.update({ label, description })
     }
-    this.a11y.setNavigationOrder(this.geo.features, (f) => this.anchors.get(f.index)?.world)
+    // Regions are stops when they carry data, or when nothing else does (a bare
+    // basemap). Under points or routes they are substrate, and walking 177
+    // country names with nothing to say about them buries the twelve that matter.
+    const stops: A11yStop[] = itemData
+      ? []
+      : this.geo.features.map((feature) => ({ kind: 'feature' as const, feature }))
+    for (const series of itemSeries) {
+      series.items.forEach((_, index) => stops.push({ kind: 'item', seriesId: series.id, index }))
+    }
+    this.a11y.setNavigationOrder(stops, (stop) =>
+      stop.kind === 'feature'
+        ? this.anchors.get(stop.feature.index)?.world
+        : this._itemSeries(stop.seriesId)?.itemAt(stop.index)?.anchor,
+    )
 
     const text = this._text
 
@@ -1423,6 +1889,9 @@ class ApexMaps extends BaseChart {
     // it before the a11y handler treats it as "leave the map". Re-adding the same
     // bound listener is a no-op, so recreation does not stack handlers.
     this.element.addEventListener('keydown', this._onKeyDown, true)
+    // On the plot rather than the SVG, so a tap on the zoom buttons counts as
+    // tapping somewhere else. Idempotent for the same reason as the line above.
+    for (const type of TOUCH_EVENTS) this.plot.addEventListener(type, this._onTouchPointer)
     const selection = this.config.interaction.selection ?? {}
     if (selection.modifier === 'none' && this.config.interaction.pan?.enabled !== false) {
       this.warnings.push(
@@ -1673,7 +2142,7 @@ class ApexMaps extends BaseChart {
       value: mark.value,
       datum: mark.datum,
       anchor: mark.anchor,
-      markKey: mark.key,
+      markKey: markKeyOf(mark),
     }
   }
 
@@ -1693,7 +2162,11 @@ class ApexMaps extends BaseChart {
       this._proximity = null
       this._clearHover()
     }
+    // A touch hover outlives its tap (see `_handleMarkPointerOut`), so the mark
+    // tapped before this one can still hold it, darkened fill and all.
+    if (this.hovered) this._clearHover()
     this._setHover(mark)
+    this._touchHover = (event as PointerEvent).pointerType === 'touch'
     this.emit(mark.feature ? 'featureHover' : 'markHover', this._eventPayload(mark) as never)
   }
 
@@ -1704,6 +2177,11 @@ class ApexMaps extends BaseChart {
   }
 
   private _handleMarkPointerOut(event: Event): void {
+    // A finger that lifts cannot go on hovering, so touch gets pointerout straight
+    // after pointerup on every tap. That is not the reader leaving the region, and
+    // clearing here flashed the tooltip for a frame and hid it before it could be
+    // read. `_handleTouchPointer` decides when a touch hover is over instead.
+    if ((event as PointerEvent).pointerType === 'touch') return
     const mark = this._resolveMark(event)
     if (!mark) return
     if (this._staysOnMark(mark, (event as PointerEvent).relatedTarget)) return
@@ -1843,7 +2321,7 @@ class ApexMaps extends BaseChart {
       value: mark.value,
       datum: mark.datum,
       anchor: mark.anchor,
-      markKey: mark.key,
+      markKey: markKeyOf(mark),
     }
   }
 
@@ -1931,8 +2409,55 @@ class ApexMaps extends BaseChart {
     const near = this._resolveNearest(point)
     if (near) {
       event.stopPropagation()
+      // A tap has no hover of its own to attribute it with, so the tooltip it
+      // leaves up would otherwise name the feature under the finger while the
+      // tap acted on the point mark beside it. Set before acting, not after:
+      // a cluster's click zooms it apart, at once under reduced motion, and the
+      // camera move that ends a touch hover has to find this one to end. Set
+      // afterwards, it pinned a tooltip to a cluster that no longer existed.
+      if (this._touchInput) {
+        this._clearHover()
+        this._setHover(near)
+        this._touchHover = true
+      }
       this._activateMark(near)
     }
+  }
+
+  /**
+   * End a touch hover when the reader does something other than tap a mark.
+   *
+   * Touch hovers outlive their tap (see `_handleMarkPointerOut`), so this is what
+   * takes one down: a finger going down on anything but a mark (empty map, the
+   * zoom buttons), or moving far enough to be a drag or a pinch rather than a
+   * wobbly tap. A tap on another mark needs nothing here, because its pointerover
+   * has already moved the hover. The view moving afterwards ends it too, in
+   * `_onCameraChange`, since the tooltip would no longer sit on its mark.
+   */
+  private _handleTouchPointer(event: Event): void {
+    const pointer = event as PointerEvent
+    if (pointer.type === 'pointerdown') this._touchInput = pointer.pointerType === 'touch'
+    if (pointer.pointerType !== 'touch' || !this.plot) return
+
+    if (pointer.type === 'pointerup' || pointer.type === 'pointercancel') {
+      this._touch = null
+      return
+    }
+
+    const at = pointerPosition(this.plot, pointer)
+    if (pointer.type === 'pointerdown') {
+      this._touch = { last: at, travel: 0 }
+      if (this._touchHover && !this._resolveMark(event)) this._clearHover()
+      return
+    }
+
+    if (!this._touch) return
+    // Measured the way ZoomPan measures a drag, so the tap it lets through as a
+    // click is exactly the tap that keeps its tooltip.
+    this._touch.travel +=
+      Math.abs(at[0] - this._touch.last[0]) + Math.abs(at[1] - this._touch.last[1])
+    this._touch.last = at
+    if (this._touchHover && this._touch.travel > TAP_SLOP) this._clearHover()
   }
 
   private _handleKeyDown(event: KeyboardEvent): void {
@@ -2138,7 +2663,13 @@ class ApexMaps extends BaseChart {
     series: FeatureSeries,
     options: DrilldownOptions,
   ): Promise<boolean> {
-    if (this._destroyed || this._drilling || !this.geo || !this.renderer) return false
+    // Not while a map change is loading: the level on screen is about to be
+    // replaced, and a drill that landed first would leave the drill trail and
+    // `geo.map` describing a level the incoming map then draws over.
+    const mapChanging = this._mapChangeLoading !== 0 && this._mapChangeLoading === this._geoLoad
+    if (this._destroyed || this._drilling || mapChanging || !this.geo || !this.renderer) {
+      return false
+    }
 
     const context: DrilldownContext = {
       key: feature.key,
@@ -2162,9 +2693,15 @@ class ApexMaps extends BaseChart {
 
     this._drilling = true
     const camera: CameraState = { ...this.viewport.camera }
+    // A map change through `updateOptions` while the child loads makes this drill
+    // stale, in the same way it makes an older map change stale.
+    const token = this._geoLoad
 
     try {
       const loading = resolveMap(target as MapSource)
+      // Handled where it is awaited below; this only keeps a drill abandoned
+      // before that point from leaving an unhandled rejection behind.
+      loading.catch(() => {})
       if (options.animate !== 'none') {
         await this.frameFeature(feature.key, {
           padding: 24,
@@ -2176,12 +2713,13 @@ class ApexMaps extends BaseChart {
       // The camera move and the pack fetch both cross the event loop, and the
       // reader can navigate away mid-flight. A destroyed map must not swap in
       // the child level; see the guard in render() for the full failure mode.
-      if (this._destroyed) return false
+      if (this._destroyed || token !== this._geoLoad) return false
 
       let resolved: Awaited<ReturnType<typeof resolveMap>>
       try {
         resolved = await loading
       } catch (error) {
+        if (token !== this._geoLoad) return false
         this.camera?.jumpTo(camera)
         this.warnings.push(
           `drilldown into "${feature.key}" failed: ${(error as Error).message ?? String(error)}`,
@@ -2190,7 +2728,7 @@ class ApexMaps extends BaseChart {
         return false
       }
 
-      if (this._destroyed) return false
+      if (this._destroyed || token !== this._geoLoad) return false
 
       const meta = resolved.meta ?? (resolved.id ? mapMeta(resolved.id) : undefined)
       const ingested = this._ingest(resolved.data, meta)
@@ -2316,7 +2854,7 @@ class ApexMaps extends BaseChart {
       ...this.userOptions,
       geo: { ...(this.userOptions.geo ?? {}), map: mapSource ?? undefined },
     }
-    this.config = applyResponsive(buildConfig(this.userOptions), this.viewport.width)
+    this.config = this._resolveConfig()
     this.mapId = mapId
     this.mapMeta = meta
     this.geo = geo
@@ -2334,6 +2872,12 @@ class ApexMaps extends BaseChart {
     this._reveal = null
     this.labels?.destroy()
     this.annotations?.destroy()
+    // The trail appears above the plot with the first level down and goes with
+    // the last level up, and a percentage-height plot shares the container with
+    // it. Drawn and measured before the fit, so the level is framed in the room
+    // the trail leaves rather than overflowing the container by its height.
+    this._renderBreadcrumb()
+    this._measure()
     this._buildViewport()
     // A level change can change which gestures exist, because a pack can declare
     // itself `fixed` and turn zoom and pan off. Drilling from a hex layout into
@@ -2608,6 +3152,9 @@ class ApexMaps extends BaseChart {
       const series = this.renderTargets.find((s) => s.id === seriesId)
       const el = this.renderer?.markFor(seriesId, markKey)
       if (el && series) {
+        // The selection is matched on the row's key, not the element's (see
+        // `_applySelectionStyles`); a feature's are the same.
+        let selectionKey = String(markKey)
         el.classList.remove('is-hovered')
         if (series.kind === 'paths') {
           el.setAttribute('opacity', String(series.config.opacity ?? 0.75))
@@ -2621,13 +3168,17 @@ class ApexMaps extends BaseChart {
           }
         } else {
           const bubble = series as BubbleSeries
-          const item = bubble.items.find((b) => b.key === markKey)
-          if (item) el.setAttribute('fill', bubble.fillFor(item))
+          const item = bubble.items.find((b) => b.markKey === markKey)
+          if (item) {
+            el.setAttribute('fill', bubble.fillFor(item))
+            selectionKey = item.key
+          }
         }
-        this._restoreStroke(series, el, markKey)
+        this._restoreStroke(series, el, selectionKey)
       }
     }
     this.hovered = null
+    this._touchHover = false
     this.tooltip?.hide()
     this.legend?.clearHighlight()
   }
@@ -2653,7 +3204,7 @@ class ApexMaps extends BaseChart {
       scale = series.colorScale
       // Bubbles size by one field and colour by another, and it is the colour
       // field the bar is showing.
-      value = series.items.find((b) => b.key === mark.markKey)?.colorValue ?? null
+      value = series.items.find((b) => b.markKey === mark.markKey)?.colorValue ?? null
     } else if ((series instanceof ArcSeries || series instanceof LineSeries) && series.colorScale) {
       scale = series.colorScale
     }
@@ -2676,13 +3227,13 @@ class ApexMaps extends BaseChart {
    * selection outline, which is the same precedence `_applySelectionStyles`
    * applies to every mark at once.
    */
-  private _restoreStroke(series: AnySeries, el: SVGElement, markKey: string | number): void {
+  private _restoreStroke(series: AnySeries, el: SVGElement, selectionKey: string): void {
     const hover = this.config.states?.hover
     if (!hover?.stroke && hover?.strokeWidth == null) return
     if (series.kind === 'paths') return
 
     const active = this.config.states.active ?? {}
-    const selected = this.selection.has(String(markKey)) && active.enabled !== false
+    const selected = this.selection.has(selectionKey) && active.enabled !== false
     const isFeature = series.kind === 'features'
     const stroke = selected
       ? this._selectedStroke()
@@ -2798,11 +3349,93 @@ class ApexMaps extends BaseChart {
     this.emit('featureClick', payload as never)
   }
 
-  private _onLegendToggle(classIndex: number, seriesIndex: number): void {
+  private _itemSeries(id: string): ItemSeries | undefined {
+    return this.series.find((s): s is ItemSeries => s.id === id && isItemSeries(s))
+  }
+
+  /** The mark behind an item stop, resolved the way hovering or clicking it is. */
+  private _itemStopMark(stop: ItemStop): ResolvedMark | null {
+    const series = this._itemSeries(stop.seriesId)
+    return series ? this._itemMark(series, stop.index) : null
+  }
+
+  /**
+   * The generated description of a map whose data is points or routes.
+   *
+   * The same sentences a choropleth gets about its regions (what kind of map,
+   * how many, what it shows, the range, the highest), counted in points or
+   * routes rather than in the basemap's areas.
+   */
+  private _describeItemSeries(series: ItemSeries): string {
+    const items: { key: string; name?: string; value: number | null }[] = series.items
+    const valued = items
+      .filter((item) => item.value != null && Number.isFinite(item.value))
+      .map((item) => ({ name: String(item.name ?? item.key), value: item.value as number }))
+      .sort((a, b) => b.value - a.value)
+    return A11y.describe({
+      type: series.type,
+      featureCount: items.length,
+      unit: series.kind === 'paths' ? ['route', 'routes'] : ['point', 'points'],
+      seriesName: series.legendTitle(),
+      // Sorted already, so the range is its two ends. No spread into Math.min:
+      // a point map can hold more rows than the engine takes as arguments.
+      domain: valued.length ? [valued[valued.length - 1].value, valued[0].value] : undefined,
+      extremes: valued.slice(0, 3),
+      // Only for a series that carries values at all. Markers for a set of
+      // offices have no value by design, and "12 points have no data" would
+      // report a gap that is not there.
+      noDataCount: valued.length ? items.length - valued.length : 0,
+    })
+  }
+
+  /**
+   * What the live region says about a bubble, marker or route: the series' own
+   * description of it, or what `a11y.announcementFormatter` writes, exactly as
+   * for a region.
+   */
+  private _describeItem(stop: ItemStop): string {
+    const series = this._itemSeries(stop.seriesId)
+    const item = series?.itemAt(stop.index)
+    if (!series || !item) return ''
+    const defaultText = series.describe(item as never)
+
+    const formatter = this.config.a11y.announcementFormatter
+    if (typeof formatter !== 'function') return defaultText
+    const text = formatter({
+      key: item.key,
+      name: item.name,
+      value: item.value,
+      datum: item.datum,
+      properties: item.properties,
+      series: series.config as Series,
+      defaultText,
+    })
+    return text == null ? defaultText : String(text)
+  }
+
+  /** Keyboard focus on an item: the highlight and tooltip that hovering it gives. */
+  private _focusItem(stop: ItemStop): void {
+    const mark = this._itemStopMark(stop)
+    if (!mark) return
+    this._clearHover()
+    this._setHover(mark)
+  }
+
+  /** Enter on an item does what a click on it does. */
+  private _activateItem(stop: ItemStop): void {
+    const mark = this._itemStopMark(stop)
+    if (mark) this._activateMark(mark)
+  }
+
+  private _onLegendToggle(classIndex: number, seriesIndex: number, muted?: boolean): void {
     let marks = false
     for (const series of this.renderTargets) {
       if (series.index !== seriesIndex) continue
-      series.toggleClass(classIndex)
+      // Set to the state the legend now shows, not flipped on its own: a flip
+      // can only ever agree with the button if the two started in agreement, and
+      // a series that disagreed once would then answer every click backwards.
+      const now = series.toggleClass(classIndex)
+      if (muted !== undefined && now !== muted) series.toggleClass(classIndex)
       // A feature series answers a toggle by draining the colour out of the
       // class, which is one attribute per feature. A route series answers it by
       // no longer emitting those routes, and that has to go through the draw:
@@ -2856,6 +3489,11 @@ class ApexMaps extends BaseChart {
     // pan has just uncovered, or schedules a new level after a zoom.
     this.tiles?.update()
     this._emitViewChange()
+    // A tooltip a tap left up is pinned to where its mark was, so a view that
+    // moves after the tap (a zoom button, a cluster or drill zoom) takes it down.
+    // Not while the finger is still down: a tap that wobbles pans the map by a
+    // pixel or two and is still a tap.
+    if (this._touchHover && !this._touch) this._clearHover()
 
     // Clustered markers depend on the camera scale, but only in steps: the level
     // is quantized, so panning never reclusters and a smooth zoom crosses a
@@ -2903,6 +3541,25 @@ class ApexMaps extends BaseChart {
   }
 
   private _observeResize(): void {
+    // A size in viewport units follows the window, and the window can change
+    // with the container staying exactly as it was (a taller window around a
+    // `'100vh'` map of fixed width), which the observer below never hears.
+    const { width, height } = this.config.chart
+    if ([width, height].some((v) => typeof v === 'string' && VIEWPORT_UNIT.test(v))) {
+      this._onWindowResize = () => {
+        const next = this._plotSize()
+        if (next.width === this.viewport.width && next.height === this.viewport.height) return
+        // Deferred and coalesced exactly as the observer's relayout is, and
+        // sharing its frame, so a resize both of them hear relayouts once.
+        if (this._resizeRaf !== null) return
+        this._resizeRaf = requestAnimationFrame(() => {
+          this._resizeRaf = null
+          if (this.rendered) this._relayout()
+        })
+      }
+      window.addEventListener('resize', this._onWindowResize)
+    }
+
     if (typeof ResizeObserver === 'undefined') return
     const isFluid =
       typeof this.config.chart.width === 'string' || typeof this.config.chart.height === 'string'
@@ -2939,21 +3596,35 @@ class ApexMaps extends BaseChart {
     // discard where the reader had navigated to.
     const previousRotation = this.viewport.rotatable ? this.viewport.rotation : undefined
 
-    this._measure()
-    this.renderer?.resize(this.viewport.width, this.viewport.height)
-    this.labels?.destroy()
-    this.annotations?.destroy()
-    this._buildViewport(previousRotation)
-    this._reprojectSeries()
+    const pass = () => {
+      this._measure()
+      this.renderer?.resize(this.viewport.width, this.viewport.height)
+      this.labels?.destroy()
+      this.annotations?.destroy()
+      this._buildViewport(previousRotation)
+      this._reprojectSeries()
 
-    // Preserve the reader's position across a resize: refitting to the data would
-    // silently discard wherever they had navigated to.
-    if (previousCenter && previousZoom !== 1) {
-      const next = this.viewport.cameraForCenter(previousCenter, previousZoom)
-      if (next) this.viewport.camera = next
+      // Preserve the reader's position across a resize: refitting to the data would
+      // silently discard wherever they had navigated to.
+      if (previousCenter && previousZoom !== 1) {
+        const next = this.viewport.cameraForCenter(previousCenter, previousZoom)
+        if (next) this.viewport.camera = next
+      }
+
+      this._draw()
     }
-
-    this._draw()
+    pass()
+    // The measure above read the legend as it was last drawn, and a legend that
+    // has just moved off a side was drawn as a tall column, not the row it is
+    // now, so a percentage-height plot came out short by the difference. Now it
+    // is drawn as what it is, once more settles it: the row's height depends on
+    // the container's width, never on the plot's, so a second pass cannot move
+    // it again. The first pass's notes would only be repeated.
+    if (this._plotSize().height !== this.viewport.height) {
+      const warnings = this.warnings.length
+      pass()
+      this.warnings.length = warnings
+    }
     this.renderer?.applyCamera()
     this.emit('resized', {
       width: this.viewport.width,
@@ -3062,10 +3733,11 @@ class ApexMaps extends BaseChart {
   /** Replace series data, tweening fills rather than rebuilding the DOM. */
   updateSeries(series: readonly Series[]): this {
     this.userOptions = merge(this.userOptions, { series })
-    this.config = applyResponsive(buildConfig(this.userOptions), this.viewport.width)
+    this.config = this._resolveConfig()
     this.warnings = []
     this._buildSeries()
     this._draw()
+    this._reconcileHeight()
     this._reportDiagnostics()
     this.emit('updated', { instance: this })
     return this
@@ -3084,7 +3756,7 @@ class ApexMaps extends BaseChart {
     if (this._destroyed) return this
     const previous = this.config
     this.userOptions = mergeOptions(this.userOptions, options ?? {})
-    this.config = applyResponsive(buildConfig(this.userOptions), this.viewport.width)
+    this.config = this._resolveConfig()
 
     // Layout counts as a map change: `updateOptions({ geo: { layout: 'hex' } })`
     // leaves `geo.map` alone but has to fetch and ingest different geometry, so
@@ -3102,6 +3774,28 @@ class ApexMaps extends BaseChart {
       // the plot, which is a resize by any other name.
       this._reservedLegendWidth() !== reservedLegendWidth(previous.legend)
 
+    // render() is still loading its geometry, so nothing is drawn yet and the
+    // instance is half built. Drawing into it now would be overwritten by the
+    // render tail, which builds everything from the live config anyway, so the
+    // config merged above is all this call has to leave behind. A map change
+    // also tells the render to load again, and the caller waits on that render:
+    // the geometry it loads is this call's map, so its failure is this call's.
+    // Any other change still resolves once the map is drawn, but it asked for no
+    // geometry and must not inherit a geometry error. Handing it the render's
+    // rejection reported one failure twice, and a `void map.updateOptions(...)`
+    // sent before the first render settled became an unhandled rejection.
+    if (this._geometryPending && this._rendering) {
+      if (mapChanged) this._geoLoad++
+      this._applyTheme()
+      this._applyStateVars()
+      this._measure()
+      if (mapChanged) return this._rendering
+      return this._rendering.then(
+        () => this,
+        () => this,
+      )
+    }
+
     // Captured before the swap, because after it the marks hold the new shapes
     // and the old ones are gone. Both halves of the comparison are needed: the
     // shapes on screen now, and which region set they were a picture of.
@@ -3118,9 +3812,25 @@ class ApexMaps extends BaseChart {
         // relate to what is on screen. Drilling changes the map through its own
         // path, so it never reaches here.
         this._resetDrill()
-        const resolved = await resolveMap(this._mapSource())
+        const token = ++this._geoLoad
+        this._mapChangeLoading = token
+        let resolved: Awaited<ReturnType<typeof resolveMap>>
+        try {
+          resolved = await resolveMap(this._mapSource())
+        } catch (error) {
+          // Superseded before it failed: the newer change reports for itself.
+          if (token !== this._geoLoad) return this
+          throw error
+        } finally {
+          if (this._mapChangeLoading === token) this._mapChangeLoading = 0
+        }
         // Same race as render(): see the guard there.
         if (this._destroyed) return this
+        // A newer map change started while this one loaded, and it draws what
+        // the config names now. Drawing this response would put a map on screen
+        // that the config no longer asks for, in whichever order the two
+        // responses arrive.
+        if (token !== this._geoLoad) return this
         this.mapId = resolved.id
         this.mapMeta = resolved.meta ?? (resolved.id ? mapMeta(resolved.id) : undefined)
         this.geo = this._ingest(resolved.data, this.mapMeta)
@@ -3148,6 +3858,9 @@ class ApexMaps extends BaseChart {
     } else {
       this._draw()
       this.renderer?.applyCamera()
+      // Showing or hiding a top or bottom legend, or a new map dropping the
+      // breadcrumb, changes no size option and still changes the plot's room.
+      this._reconcileHeight()
     }
 
     // Only between two pictures of the same regions. Changing `map` outright
@@ -3267,10 +3980,16 @@ class ApexMaps extends BaseChart {
       }
     }
 
+    // The element is found by its own key and the selection is matched on the
+    // row's key, the one the page gave (see `series/keys`). Selection ids are
+    // public (`selectionChange`, linked maps, `setSelection`), so they have to
+    // be keys the page wrote: rows that share an id or name select together,
+    // as one id from a map linked by name has to light up every row it names.
+    // Rows the page means to select one at a time need ids of their own.
     for (const series of this.series) {
       if (series instanceof BubbleSeries) {
         for (const item of series.items) {
-          const el = this.renderer.symbolFor(series.id, item.key)
+          const el = this.renderer.symbolFor(series.id, item.markKey)
           if (!el) continue
           const selected = this.selection.has(item.key)
           el.classList.toggle('is-selected', selected)
@@ -3289,7 +4008,7 @@ class ApexMaps extends BaseChart {
 
       if (series instanceof MarkerSeries) {
         for (const item of series.items) {
-          const el = this.renderer.markGroupFor(series.id, item.key)
+          const el = this.renderer.markGroupFor(series.id, item.markKey)
           if (!el) continue
           const selected = this.selection.has(item.key)
           el.classList.toggle('is-selected', selected)
@@ -3439,7 +4158,9 @@ class ApexMaps extends BaseChart {
       return this.camera.flyTo(move)
     }
 
-    const bounds = this.viewport.measure(geo)
+    // Seam-aware: Russia or Fiji, cut at the antimeridian, would otherwise
+    // measure as the whole width of the map and frame the world.
+    const bounds = this.viewport.frameBounds(geo)
     if (!bounds) return
     await this.camera.fitBounds(bounds, options)
   }
@@ -3509,12 +4230,26 @@ class ApexMaps extends BaseChart {
     if (this.viewport.rotatable && !sameRotation(this.viewport.rotation, this._initialRotation)) {
       this.rotateTo(this._initialRotation)
     }
-    const bounds = this.viewport.measure(this.geo.collection)
-    if (!bounds) return
-    await this.camera.fitBounds(bounds, {
-      padding: (this.config.geo.view?.padding ?? 16) as Padding,
-      ...options,
-    })
+    const { padding, transition = 'fly', duration } = options
+    // The opening view is the identity camera: the projection was fitted to
+    // whatever `_buildViewport` chose (a pack's recommended box, `geo.view.fit`,
+    // the world or the data) and the camera started untouched over it. Refitting
+    // the whole collection instead let outlying geometry, Réunion on a map of
+    // Europe or everything outside a requested box, decide the frame, and the
+    // minimum zoom then clamped it off-centre. A padding other than the fit's
+    // own is the one case that needs measuring, and it measures the same target.
+    let next: CameraState = { k: 1, x: 0, y: 0 }
+    if (padding !== undefined) {
+      const bounds = this.viewport.frameBounds(this._fitTarget ?? this.geo.collection)
+      if (!bounds) return
+      next = this.viewport.cameraForBounds(bounds, {
+        padding,
+        maxZoom: this.camera.options.maxZoom,
+      })
+    }
+    if (transition === 'jump') return void this.camera.jumpTo(next)
+    if (transition === 'ease') return this.camera.easeTo({ ...next, duration })
+    return this.camera.flyTo({ ...next, duration })
   }
 
   /**
@@ -3549,11 +4284,31 @@ class ApexMaps extends BaseChart {
    * tooltips are HTML outside the SVG, so the export is the map plot itself.
    */
   getSvgString(options: ExportOptions = {}): string {
+    return serializeSvg(this._exportRoot(), options)
+  }
+
+  /**
+   * The live SVG, ready to have its styles read for an export.
+   *
+   * An export reads computed styles, and during the entrance fade those hold the
+   * fade's current frame: the mark layers at opacity 0, or a fraction of 1,
+   * which the file would keep with no animation left to lift it. Whoever exports
+   * straight after `render()` (a report, a thumbnail, a server-side capture) is
+   * asking for the map, not its first frame, so the fade is finished here, on
+   * screen too. Only the entrance: a travelling flow is exported as it stands on
+   * purpose (see `export/Exporter`).
+   */
+  private _exportRoot(): SVGSVGElement {
     const root = this.renderer?.root
     if (!root) {
       throw new Error('Nothing to export yet: render() must complete first.')
     }
-    return serializeSvg(root, options)
+    if (this._enterTimer !== null) {
+      clearTimeout(this._enterTimer)
+      this._enterTimer = null
+      this.element.classList.remove('apexmaps--enter')
+    }
+    return root
   }
 
   /** Download the current view as an `.svg` file. */
@@ -3598,7 +4353,18 @@ class ApexMaps extends BaseChart {
       inheritedBackground(this.element) ??
       this._theme?.rasterPaper ??
       '#ffffff'
-    const markup = this.getSvgString({ ...options, background })
+    // Image fill files are embedded first, since the rasterizer can fetch none of
+    // them. The root is asked for again afterwards: the map may have been
+    // destroyed while the files were in flight.
+    const embedded = await embedImages(this._exportRoot(), (url) => {
+      if (this._isDebug()) {
+        console.warn(
+          `ApexMaps: the image fill "${url}" could not be read for the PNG export, so its ` +
+            'regions export as their background colour. A file on another origin needs CORS headers.',
+        )
+      }
+    })
+    const markup = serializeSvg(this._exportRoot(), { ...options, background }, embedded)
     return rasterize(markup, {
       width: this.viewport.width,
       height: this.viewport.height,
@@ -4083,9 +4849,10 @@ class ApexMaps extends BaseChart {
   /**
    * Return the camera to the fit, the view the projection was framed for.
    *
-   * The identity camera rather than `resetView`, because the fit is whatever
-   * `geo.view.fit` asked for (a bbox, the world) and `resetView` reframes the
-   * data instead.
+   * The same identity camera `resetView` lands on, but not `resetView` itself:
+   * that one also turns a spun globe back and flies on its own clock, while a
+   * layout change has just built a new viewport (so any rotation is already the
+   * new view's own) and needs the camera to keep pace with the morph.
    *
    * @param duration Ease over this many ms, the length of the morph running
    *   alongside, so the shapes and the frame land together. The captured shapes
@@ -4102,6 +4869,50 @@ class ApexMaps extends BaseChart {
     const fit = { k: 1, x: 0, y: 0 }
     if (duration > 0) void camera.easeTo({ ...fit, duration, ease: 'cubicInOut' })
     else camera.jumpTo(fit)
+  }
+
+  /**
+   * Turn the sphere to face what is about to be fitted, when the caller left
+   * the rotation to the map.
+   *
+   * An azimuthal projection shows a hemisphere (less, on a gnomonic) round its
+   * centre, which defaults to 0°, 0°. Japan, Australia and the United States are
+   * behind that limb, so fitting them there fitted nothing at all: a NaN scale,
+   * a blank map, and no later rotation able to recover it. Facing the data is
+   * also simply the better view of it, the least distorted one. Only for a
+   * target that fits in a hemisphere's width: one that runs most of the way
+   * round has no single place to face, and keeps the projection's own rotation.
+   *
+   * A flat map turns only for a `geo.view.fit` box across the antimeridian,
+   * which is the caller asking for a Pacific view in so many words. Anything
+   * else keeps the rotation the projection has, and tiles forbid a turn at all.
+   */
+  private _turnToward(
+    target: unknown,
+    projection: ProjectionName | ProjectionSpec,
+    fit: unknown,
+  ): void {
+    if (typeof projection === 'object' && projection?.rotate != null) return
+    const vp = this.viewport
+    if (vp.supportsRecentre()) {
+      const [[west], [east]] = Viewport.bounds(target)
+      const span = east >= west ? east - west : east - west + 360
+      if (!(span < 180)) return
+      const centre = Viewport.centroid(target)
+      if (!centre.every(Number.isFinite)) return
+      vp.setRotation(vp.rotationFor(centre))
+    } else if (
+      Array.isArray(fit) &&
+      fit[0] > fit[2] &&
+      vp.rotatable &&
+      !this.config.geo.tiles?.url
+    ) {
+      const middle = (fit[0] + fit[2] + 360) / 2
+      vp.setRotation([-middle, vp.rotation[1], vp.rotation[2]])
+    } else {
+      return
+    }
+    this._initialRotation = vp.rotation
   }
 
   /**
@@ -4269,8 +5080,9 @@ class ApexMaps extends BaseChart {
   /** Whether the page itself passed a value at `path`; see `passedOption`. */
   private _passed(path: readonly (string | number)[]): boolean {
     // Before the first measure the config has no responsive rule applied, and
-    // no width matches none.
-    const width = this.viewport?.width
+    // no width matches none. Otherwise the width the rules were matched at, so
+    // this answers for the same rules the config holds.
+    const width = this._matchedWidth
     return passedOption(this.userOptions, width > 0 ? width : Infinity, path)
   }
 
@@ -4319,7 +5131,10 @@ class ApexMaps extends BaseChart {
     this.globe?.stop()
     this.zoomPan?.detach()
     this._resizeObserver?.disconnect()
+    if (this._onWindowResize) window.removeEventListener('resize', this._onWindowResize)
+    this._onWindowResize = null
     this.element.removeEventListener('keydown', this._onKeyDown, true)
+    for (const type of TOUCH_EVENTS) this.plot?.removeEventListener(type, this._onTouchPointer)
 
     for (const layer of [this.renderer?.marksLayer, this.renderer?.symbolLayer]) {
       if (!layer) continue
@@ -4367,6 +5182,7 @@ class ApexMaps extends BaseChart {
       'apexmaps--legend-bottom',
       'apexmaps--legend-left',
       'apexmaps--legend-right',
+      'apexmaps--fluid-width',
     )
     this.element.style.removeProperty('--apexmaps-legend-width')
     // `remove` also TRACKS the container, because signature verification is
@@ -4526,6 +5342,27 @@ class ApexMaps extends BaseChart {
  * classes, particularly when a hover marker is going to ride along it. Ordinal
  * scales get none, because a bar implies an order categories do not have.
  */
+/** What a series' legend classes stand for, as `_restoreLegendMutes` needs it. */
+interface LegendClasses {
+  type: AnySeries['type']
+  /** The category of each class, when the classes are categories; else null. */
+  categories: readonly string[] | null
+}
+
+/**
+ * Read off the scale the legend is drawn from: a feature series' `scale`, or
+ * the `colorScale` of a point or path series. A marker's `colorBy` scale is
+ * ordinal, so it answers here like any other categorical scale.
+ */
+function legendClassesOf(series: AnySeries): LegendClasses {
+  const { colorScale, scale } = series as { colorScale?: Scale | null; scale?: Scale }
+  const source = colorScale ?? scale
+  return {
+    type: series.type,
+    categories: source?.isOrdinal ? [...source.categories] : null,
+  }
+}
+
 function reservedLegendWidth(legend: LegendOptions | undefined): number {
   if (!legend || legend.show === false) return 0
   if (legend.position !== 'left' && legend.position !== 'right') return 0

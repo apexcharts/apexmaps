@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest'
 import ApexMaps from '../src/ApexMaps'
-import { download } from '../src/export/Exporter'
+import { download, embedImages, serializeSvg } from '../src/export/Exporter'
 
 /**
  * Static export.
@@ -184,6 +184,161 @@ describe('export', () => {
     const map = await renderedMap(el)
     map.destroy()
     expect(() => map.getSvgString()).toThrow(/render\(\) must complete first/)
+  })
+
+  it('an export straight after render settles the entrance fade instead of freezing it', async () => {
+    const map = new ApexMaps(el, {
+      chart: { width: 800, height: 400, animations: { entrance: true, speed: 400 } },
+      geo: { map: BOX as never },
+      series: [{ type: 'choropleth', data: [{ key: 'AAA', value: 1 }] }],
+    } as never)
+    await map.render()
+    expect(el.classList.contains('apexmaps--enter')).toBe(true)
+
+    // While the class is on, a browser computes the fade's current frame for the
+    // mark layers, and the style walk would bake that opacity into the file.
+    map.getSvgString()
+    expect(el.classList.contains('apexmaps--enter')).toBe(false)
+
+    map.destroy()
+  })
+
+  it('writes an image fill href as an absolute URL, so the file resolves it off the page', async () => {
+    const map = new ApexMaps(el, {
+      chart: { width: 800, height: 400 },
+      geo: { map: BOX as never },
+      series: [
+        {
+          type: 'choropleth',
+          data: [{ key: 'AAA', value: 1 }],
+          fill: { image: { src: 'img/scene.png' } },
+        },
+      ],
+    } as never)
+    await map.render()
+
+    const markup = map.getSvgString()
+    const absolute = new URL('img/scene.png', document.baseURI).href
+    // Both spellings, `href` and `xlink:href`, carry it.
+    expect(markup.split(`href="${absolute}"`)).toHaveLength(3)
+    expect(markup).not.toContain('href="img/scene.png"')
+    // The live chart keeps what it was given.
+    expect(el.querySelector('pattern image')!.getAttribute('href')).toBe('img/scene.png')
+
+    map.destroy()
+  })
+
+  async function imageMap(src: string) {
+    const map = new ApexMaps(el, {
+      chart: { width: 800, height: 400 },
+      geo: { map: BOX as never },
+      series: [
+        {
+          type: 'choropleth',
+          data: [
+            { key: 'AAA', value: 1 },
+            { key: 'BBB', value: 9 },
+          ],
+          fill: { image: { src } },
+        },
+      ],
+    } as never)
+    await map.render()
+    return map
+  }
+
+  it('embedImages fetches each image fill file once, for serializeSvg to inline', async () => {
+    const fetcher = vi.fn(async () => ({
+      ok: true,
+      blob: async () =>
+        new Blob(['<svg xmlns="http://www.w3.org/2000/svg"/>'], { type: 'image/svg+xml' }),
+    }))
+    vi.stubGlobal('fetch', fetcher)
+    try {
+      const map = await imageMap('img/a.svg')
+      const root = (map as any).renderer.root as SVGSVGElement
+      // Two features, two patterns, one file.
+      expect(root.querySelectorAll('pattern image')).toHaveLength(2)
+
+      const embedded = await embedImages(root)
+      const absolute = new URL('img/a.svg', document.baseURI).href
+      expect(fetcher).toHaveBeenCalledTimes(1)
+      expect(embedded.get(absolute)).toMatch(/^data:image\/svg\+xml/)
+
+      const markup = serializeSvg(root, {}, embedded)
+      expect(markup).not.toContain(absolute)
+      // The file is written once, under one spelling, and each pattern refers
+      // to it. A copy per pattern grew the markup with features times file
+      // size, until the browser could not decode it and the PNG export failed.
+      expect(markup.match(/href="data:image\/svg\+xml[^"]*"/g)).toHaveLength(1)
+      const doc = document.createElement('div')
+      doc.innerHTML = markup.replace(/^<\?xml[^>]*>\s*/, '')
+      const uses = Array.from(doc.querySelectorAll('pattern use'))
+      expect(uses).toHaveLength(2)
+      expect(doc.querySelectorAll('pattern image')).toHaveLength(0)
+      const symbol = doc.querySelector('defs symbol')!
+      for (const use of uses) {
+        expect(use.getAttribute('href')).toBe(`#${symbol.id}`)
+        // The box the image had moves to the use, which sizes the symbol.
+        expect(Number(use.getAttribute('width'))).toBeGreaterThan(0)
+        expect(Number(use.getAttribute('height'))).toBeGreaterThan(0)
+      }
+      const inner = symbol.querySelector('image')!
+      expect(inner.getAttribute('width')).toBe('100%')
+      expect(inner.getAttribute('preserveAspectRatio')).toBe('xMidYMid slice')
+      map.destroy()
+    } finally {
+      vi.unstubAllGlobals()
+    }
+  })
+
+  it('embedImages reports a file it cannot read and the export keeps its URL', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => {
+        throw new TypeError('Failed to fetch')
+      }),
+    )
+    try {
+      const map = await imageMap('http://elsewhere.test/b.png')
+      const root = (map as any).renderer.root as SVGSVGElement
+      const missed: string[] = []
+      const embedded = await embedImages(root, (url) => missed.push(url))
+      expect(missed).toEqual(['http://elsewhere.test/b.png'])
+      expect(serializeSvg(root, {}, embedded)).toContain('href="http://elsewhere.test/b.png"')
+      map.destroy()
+    } finally {
+      vi.unstubAllGlobals()
+    }
+  })
+
+  it('the PNG path fetches image fill files before it rasterizes', async () => {
+    const fetcher = vi.fn(async () => ({
+      ok: true,
+      blob: async () => new Blob(['x'], { type: 'image/png' }),
+    }))
+    vi.stubGlobal('fetch', fetcher)
+    try {
+      const map = new ApexMaps(el, {
+        chart: { width: 800, height: 400 },
+        geo: { map: BOX as never },
+        series: [
+          {
+            type: 'choropleth',
+            data: [{ key: 'AAA', value: 1 }],
+            fill: { image: { src: '/scenes/a.png' } },
+          },
+        ],
+      } as never)
+      await map.render()
+      // jsdom has no canvas, so the raster step still fails, but only after the
+      // image has been fetched for embedding.
+      await expect(map.dataURI()).rejects.toThrow(/canvas 2d context/)
+      expect(fetcher).toHaveBeenCalledWith(new URL('/scenes/a.png', document.baseURI).href)
+      map.destroy()
+    } finally {
+      vi.unstubAllGlobals()
+    }
   })
 
   it('download() refuses a blob when the environment cannot address one', () => {

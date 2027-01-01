@@ -39,6 +39,7 @@
 import { createScale, Scale } from '../scales/Scale'
 import { colorScopeElement, needsBrowser, parseRgba, withColorScope } from '../scales/Color'
 import { Viewport } from '../geo/Viewport'
+import { projectVisible } from '../geo/Placement'
 import { clusterLevel, levelScale } from '../geo/Cluster'
 import { aggregateOf, binPoints, cellRing } from '../geo/Hexbin'
 import type { BinOrientation, HexBin } from '../geo/Hexbin'
@@ -129,7 +130,8 @@ export class HexbinSeries {
         value,
         datum,
         lonLat,
-        world: viewport.project(lonLat),
+        // Null behind a globe's horizon, which keeps the point out of every bin.
+        world: projectVisible(viewport, lonLat),
       })
     })
 
@@ -154,7 +156,7 @@ export class HexbinSeries {
   /** Recompute world positions after a projection change. */
   reproject(viewport: Viewport): void {
     for (const item of this.items) {
-      item.world = viewport.project(item.lonLat)
+      item.world = projectVisible(viewport, item.lonLat)
       item.anchor = item.world ?? undefined
     }
     this.cachedValid = false

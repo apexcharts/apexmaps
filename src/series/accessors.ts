@@ -40,6 +40,46 @@ export function readNumber(source: unknown, field: FieldAccessor<number>): numbe
   return Number.isFinite(n) ? n : null
 }
 
+/**
+ * Read a category for an ordinal scale. A number stays a number, so numeric
+ * codes format and sort as they always did; anything else present becomes its
+ * string. Null when absent, or a number that is not finite, exactly as
+ * `readNumber` would say. Reading a category as a number is what turned every
+ * named category into no-data.
+ */
+export function readCategory(
+  source: unknown,
+  field: FieldAccessor<unknown>,
+): number | string | null {
+  const raw = readField(source, field)
+  if (raw == null || raw === '') return null
+  if (typeof raw === 'number') return Number.isFinite(raw) ? raw : null
+  return String(raw)
+}
+
+/**
+ * A value as the page's number formatter writes it, a category included.
+ *
+ * A category goes through the formatter too, so a page that maps categories
+ * to display names gets them. The tooltip and the keyboard announcement both
+ * come here, so they cannot disagree about it, which they did when only the
+ * tooltip passed categories on: a sighted reader saw 'Party B' while a screen
+ * reader heard 'blue'. A formatter written for numbers cannot format a
+ * category, and the formatter's type says numbers, so one that throws, or that
+ * answers NaN (`Intl.NumberFormat`'s `format` does), leaves the category as
+ * written rather than failing the hover or speaking "NaN".
+ */
+export function formatValue(value: number | string, format: (v: number) => string): string {
+  if (typeof value === 'number') return format(value)
+  try {
+    const text = format(value as unknown as number)
+    if (typeof text === 'string' && text && !/\bNaN\b/.test(text)) return text
+  } catch {
+    // Written for numbers; the category below is the honest answer.
+  }
+  return value
+}
+
 /** Read a field as a display string, or undefined when absent. */
 export function readText(source: unknown, field: FieldAccessor<string>): string | undefined {
   const raw = readField(source, field as FieldAccessor<unknown>)

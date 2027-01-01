@@ -9,6 +9,7 @@
  */
 
 import { html, remove, escapeHtml } from '../utils/dom'
+import { formatValue } from '../series/accessors'
 import type { ScreenPoint, TooltipOptions } from '../types'
 
 export class Tooltip {
@@ -143,9 +144,11 @@ export class Tooltip {
   /**
    * A value as the default tooltip writes it: through `tooltip.valueFormatter`
    * when the page set one, as the plain number otherwise. Shared with the
-   * keyboard announcement for the same reason as the title.
+   * keyboard announcement for the same reason as the title. An ordinal series'
+   * value is its category, which goes through the formatter as well, under the
+   * rule in `formatValue`.
    */
-  static defaultValue(value: number, format?: (v: number) => string): string {
-    return format ? format(value) : String(value)
+  static defaultValue(value: number | string, format?: (v: number) => string): string {
+    return format ? formatValue(value, format) : String(value)
   }
 }

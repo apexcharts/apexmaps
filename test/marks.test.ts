@@ -264,6 +264,53 @@ describe('bubble series', () => {
     expect(map.series[0].join.matched).toBe(2)
   })
 
+  /*
+   * The centroid of a whole MultiPolygon is not a place in the region: French
+   * Guiana pulls France's to northern Spain, and Norway's and Japan's islands
+   * pull theirs out to sea. A joined mark belongs on the region's largest part,
+   * as its label does, so the two agree.
+   */
+  it('places joined marks on the main body of a multipart region', async () => {
+    const MAINLAND: Record<string, [[number, number], [number, number]]> = {
+      France: [
+        [-5, 42],
+        [9, 51],
+      ],
+      Norway: [
+        [4, 57],
+        [31, 71],
+      ],
+      Japan: [
+        [129, 30],
+        [146, 46],
+      ],
+    }
+    const rows = Object.keys(MAINLAND).map((name) => ({ name, value: 1 }))
+    await render({
+      series: [
+        { type: 'bubble', name: 'Bubbles', joinBy: 'name', data: rows },
+        { type: 'marker', name: 'Markers', joinBy: 'name', data: rows },
+        {
+          type: 'arc',
+          name: 'Routes',
+          joinBy: 'name',
+          data: [{ from: 'Brazil', to: 'France', value: 1 }],
+        },
+      ],
+    })
+    const inside = (name: string, [lon, lat]: [number, number]) => {
+      const [[w, s], [e, n]] = MAINLAND[name]
+      return lon >= w && lon <= e && lat >= s && lat <= n
+    }
+    for (const series of [map.series[0], map.series[1]]) {
+      expect(series.items).toHaveLength(3)
+      for (const item of series.items) {
+        expect(inside(item.name, item.lonLat), `${series.config.name} ${item.name}`).toBe(true)
+      }
+    }
+    expect(inside('France', map.series[2].items[0].to)).toBe(true)
+  })
+
   it('reports data it cannot place', async () => {
     await render({
       series: [

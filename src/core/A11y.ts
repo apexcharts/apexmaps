@@ -21,12 +21,20 @@
 import { svg, html, remove } from '../utils/dom'
 import type { A11yOptions, NormalizedFeature, WorldPoint } from '../types'
 
+/**
+ * One keyboard stop: a region, or one item (a bubble, a marker, a route) of a
+ * point or route series. Items are addressed by series and index rather than
+ * held, because a data update rebuilds the series objects they belong to.
+ */
+export type A11yStop =
+  | { kind: 'feature'; feature: NormalizedFeature }
+  | { kind: 'item'; seriesId: string; index: number }
+
 /** What the host must expose for keyboard navigation to work. */
 export interface A11yAccess {
-  features: NormalizedFeature[]
-  describe: (feature: NormalizedFeature) => string
-  focus: (feature: NormalizedFeature) => void
-  select: (feature: NormalizedFeature) => void
+  describe: (stop: A11yStop) => string
+  focus: (stop: A11yStop) => void
+  select: (stop: A11yStop) => void
 }
 
 export class A11y {
@@ -37,7 +45,7 @@ export class A11y {
   liveRegion: HTMLElement | null = null
   table: HTMLElement | null = null
   cursor = -1
-  order: NormalizedFeature[] = []
+  order: A11yStop[] = []
   private readonly _onKeyDown: (event: KeyboardEvent) => void
 
   constructor({
@@ -96,30 +104,35 @@ export class A11y {
   }
 
   /**
+   * Regions first and items after them, each group in reading order and each
+   * held to `keyboardFeatureLimit` on its own: a county map too dense to walk
+   * should not take the forty bubbles drawn over it out of reach with it.
+   *
    * @param anchorOf World-space anchor lookup, used only for reading order.
    */
   setNavigationOrder(
-    features: NormalizedFeature[],
-    anchorOf: (feature: NormalizedFeature) => WorldPoint | undefined,
+    stops: A11yStop[],
+    anchorOf: (stop: A11yStop) => WorldPoint | undefined,
   ): void {
     const limit = this.options.keyboardFeatureLimit ?? 500
-    if (features.length > limit) {
-      // Above the limit, keyboard walking is not a useful interaction. The data
-      // table (and the description) remain the accessible path.
-      this.order = []
-      return
-    }
     // Reading order: top to bottom, then left to right, in bands. Raw y-sorting
     // zigzags across a wide map and is disorienting to walk.
     const band = 24
-    this.order = [...features].sort((a, b) => {
-      const pa = anchorOf(a)
-      const pb = anchorOf(b)
-      const ay = Math.round((pa?.[1] ?? 0) / band)
-      const by = Math.round((pb?.[1] ?? 0) / band)
-      if (ay !== by) return ay - by
-      return (pa?.[0] ?? 0) - (pb?.[0] ?? 0)
-    })
+    const walk = (kind: A11yStop['kind']) => {
+      const group = stops.filter((stop) => stop.kind === kind)
+      // Above the limit, keyboard walking is not a useful interaction. The data
+      // table (and the description) remain the accessible path.
+      if (group.length > limit) return []
+      return group.sort((a, b) => {
+        const pa = anchorOf(a)
+        const pb = anchorOf(b)
+        const ay = Math.round((pa?.[1] ?? 0) / band)
+        const by = Math.round((pb?.[1] ?? 0) / band)
+        if (ay !== by) return ay - by
+        return (pa?.[0] ?? 0) - (pb?.[0] ?? 0)
+      })
+    }
+    this.order = [...walk('feature'), ...walk('item')]
   }
 
   private _handleKeyDown(event: KeyboardEvent): void {
@@ -158,11 +171,11 @@ export class A11y {
   }
 
   private _announceCursor(): void {
-    const feature = this.order[this.cursor]
-    if (!feature) return
+    const stop = this.order[this.cursor]
+    if (!stop) return
     const api = this.access()
-    api.focus(feature)
-    this.announce(api.describe(feature))
+    api.focus(stop)
+    this.announce(api.describe(stop))
   }
 
   announce(message: string): void {
@@ -231,17 +244,24 @@ export class A11y {
     extremes = [],
     classDescription,
     noDataCount = 0,
+    unit = ['area', 'areas'],
   }: {
     type: string
+    /** How many of `unit` the map shows. */
     featureCount: number
     seriesName?: string
     domain?: [number, number]
     extremes?: { name: string; value: number }[]
     classDescription?: string
     noDataCount?: number
+    /**
+     * What is counted, singular then plural. Areas, unless the map's data is
+     * points or routes, where the regions under them are only a basemap.
+     */
+    unit?: [string, string]
   }): string {
     const parts: string[] = []
-    parts.push(`${type} map of ${featureCount} ${featureCount === 1 ? 'area' : 'areas'}`)
+    parts.push(`${type} map of ${featureCount} ${featureCount === 1 ? unit[0] : unit[1]}`)
     if (seriesName) parts.push(`showing ${seriesName}`)
     if (domain && Number.isFinite(domain[0]) && Number.isFinite(domain[1])) {
       parts.push(`values range from ${formatValue(domain[0])} to ${formatValue(domain[1])}`)
@@ -253,7 +273,9 @@ export class A11y {
       )
     }
     if (noDataCount > 0) {
-      parts.push(`${noDataCount} ${noDataCount === 1 ? 'area has' : 'areas have'} no data`)
+      parts.push(
+        `${noDataCount} ${noDataCount === 1 ? `${unit[0]} has` : `${unit[1]} have`} no data`,
+      )
     }
     // Each part is a sentence, so each one starts with a capital. Joining raw gave
     // "map of 37 areas. showing Adoption. values range from…", which reads as

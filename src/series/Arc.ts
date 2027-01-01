@@ -24,7 +24,8 @@ import { featuresByKey, joinFields } from '../data/Join'
 import { bezierArc, greatCircleLine, greatCircleMidpoint } from '../geo/Geodesic'
 import { createScale, Scale } from '../scales/Scale'
 import { createSizeScale, SizeScale } from '../scales/SizeScale'
-import { Viewport } from '../geo/Viewport'
+import type { Viewport } from '../geo/Viewport'
+import { projectVisible, regionAnchor, routeAnchor } from '../geo/Placement'
 import type {
   ArcDatum,
   ArcSeriesOptions,
@@ -198,13 +199,21 @@ export class ArcSeries {
         // pixel. It is also why this is the one path model that streaks across the
         // map instead of being cut at the antimeridian, and a straight line that
         // does not do that would not be the thing `geodesic: false` promises.
-        const a = viewport.project(item.from)
-        const b = viewport.project(item.to)
+        //
+        // An end behind a globe's horizon has no place on screen to draw a chord
+        // to: projecting it anyway lands on the mirror image of the place.
+        const a = projectVisible(viewport, item.from)
+        const b = projectVisible(viewport, item.to)
         item.d = a && b ? bezierArc(a, b, curvature) : ''
       }
 
+      // On the great-circle midpoint, or where the drawn stroke comes nearest
+      // it when the midpoint is behind a globe's horizon (see `routeAnchor`). A
+      // route with nothing drawn has nothing to point at.
       const midpoint = greatCircleMidpoint(item.from, item.to)
-      item.anchor = viewport.project(midpoint) ?? undefined
+      item.anchor = item.d
+        ? (routeAnchor(viewport, [item.from, midpoint, item.to], 1) ?? undefined)
+        : undefined
     }
   }
 
@@ -268,7 +277,7 @@ export class ArcSeries {
       for (const lonLat of [item.from, item.to]) {
         const key = `${lonLat[0].toFixed(4)},${lonLat[1].toFixed(4)}`
         if (seen.has(key)) continue
-        const world = viewport.project(lonLat)
+        const world = projectVisible(viewport, lonLat)
         if (world) seen.set(key, world)
       }
     })
@@ -341,11 +350,9 @@ export class ArcSeries {
       // centroid does.
       const feature = group?.[group.length - 1]
       if (!feature) return null
-      const lonLat = Viewport.centroid({
-        type: 'Feature',
-        geometry: feature.geometry,
-        properties: {},
-      })
+      // The region's largest part, so a route to France ends in France and not
+      // at the point between the mainland and French Guiana.
+      const lonLat = regionAnchor(feature.geometry)
       if (!Number.isFinite(lonLat[0]) || !Number.isFinite(lonLat[1])) return null
       return { lonLat, label: feature.name ?? value }
     }

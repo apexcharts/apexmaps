@@ -51,6 +51,16 @@ export class Viewport {
   camera: CameraState = { k: 1, x: 0, y: 0 }
   /** World-space bounds of the fitted content. */
   worldBounds: WorldBounds | null = null
+  /** The projection as specified, to tell a resize's rebuild from a new projection. */
+  private _projectionKey = ''
+  /**
+   * The side of the seam each object was framed on (see `_seamSide`), with the
+   * projection and turn it was chosen under. Choosing weighs both halves by
+   * area, four passes over the geometry, and the answer is about geography and
+   * orientation, never pixels, so a resize or a refit asks once and then
+   * measures only the half it already chose.
+   */
+  private _seamSides = new WeakMap<object, { view: string; side: number }>()
   /**
    * The projection's `[lambda, phi, gamma]`, mirrored here so callers have one
    * place to read it and so it survives the projection being rebuilt by a
@@ -73,6 +83,7 @@ export class Viewport {
   setProjection(spec: ProjectionName | ProjectionSpec): void {
     this.projection = createProjection(spec)
     this.projectionName = typeof spec === 'string' ? spec : spec?.name || 'equalEarth'
+    this._projectionKey = typeof spec === 'string' ? spec : JSON.stringify(spec ?? null)
     // Read back rather than copy the spec: composite projections ignore `rotate`
     // and several projections carry a non-zero default, so the projection itself
     // is the only honest source.
@@ -142,15 +153,43 @@ export class Viewport {
     const y1 = Math.max(y0 + 1, this.height - p.bottom)
 
     if (typeof this.projection.fitExtent === 'function') {
-      this.projection.fitExtent(
-        [
-          [x0, y0],
-          [x1, y1],
-        ],
-        object,
-      )
-      this.path = geoPath(this.projection as never) as unknown as GeoPathLike
-      this._refineFit(object, x0, y0, x1, y1)
+      // Decided once, before the scale changes, because it is a question about
+      // geography and the projection's orientation, not about pixels.
+      const cut = this._crossesSeam(object)
+      const frame = () => (cut && this._seamSide(object)) || this.measure(object)
+      // Across the seam the box worth fitting is one side of it, which
+      // `fitExtent` cannot be told about, so its pass over the whole object
+      // would only be thrown away. `_fitBox` is a linear rescale from whatever
+      // scale the projection has, so it needs no pass before it, and a second
+      // one, measured at the new scale, is the refinement `_refineFit` does in
+      // two passes. So a fit across the seam walks the geometry no more often
+      // than a fit did before the seam was considered. Only when the box cannot
+      // be fitted does `fitExtent` run after all, so the map is never unfitted.
+      if (cut && this._fitBox(frame(), x0, y0, x1, y1)) {
+        this._fitBox(frame(), x0, y0, x1, y1)
+      } else {
+        this.projection.fitExtent(
+          [
+            [x0, y0],
+            [x1, y1],
+          ],
+          object,
+        )
+        this.path = geoPath(this.projection as never) as unknown as GeoPathLike
+        this._refineFit(frame, x0, y0, x1, y1)
+      }
+      // Nothing of `object` survived the clip, so d3 measured an empty box and
+      // fitted to it, which is a NaN scale: every path after that is NaN, and
+      // no rotation can bring the map back because the scale stays poisoned.
+      // An azimuthal projection turned away from its data, or an explicit
+      // rotate and clip angle that hide everything, end up here. The sphere is
+      // the honest fallback, an empty globe that a rotation can still fill.
+      // Only on projections that can rotate: those are the ones whose clip can
+      // hide a whole object, and the ones that can draw a sphere at all.
+      if (!this._fitted() && this.rotatable && !isSphere(object)) {
+        this.fit({ type: 'Sphere' }, padding)
+        return
+      }
     } else if (typeof this.projection.scale === 'function') {
       // Projections without fitExtent (rare, and only custom ones) get a
       // best-effort centre so they render something sane rather than nothing.
@@ -175,10 +214,18 @@ export class Viewport {
    * schematic shapes, tilegrams) does not. One correction pass converges because
    * the residual after rescaling is second-order.
    *
+   * @param frame Measures the box being fitted: the object's bounds, or the
+   *   side of the seam the fit chose (see `frameBounds`).
    */
-  private _refineFit(object: unknown, x0: number, y0: number, x1: number, y1: number): void {
+  private _refineFit(
+    frame: () => WorldBounds | null,
+    x0: number,
+    y0: number,
+    x1: number,
+    y1: number,
+  ): void {
     if (!this.projection) return
-    const bounds = this.measure(object)
+    const bounds = frame()
     if (!bounds) return
 
     const targetW = x1 - x0
@@ -197,7 +244,7 @@ export class Viewport {
     this.path = geoPath(this.projection as never) as unknown as GeoPathLike
 
     // Re-centre: scaling happened about the projection origin, not the content.
-    const scaled = this.measure(object)
+    const scaled = frame()
     if (!scaled) return
     const translate = this.projection.translate()
     this.projection.translate([
@@ -205,6 +252,173 @@ export class Viewport {
       translate[1] + (y0 + y1) / 2 - (scaled[0][1] + scaled[1][1]) / 2,
     ])
     this.path = geoPath(this.projection as never) as unknown as GeoPathLike
+  }
+
+  /**
+   * Rescale and re-centre the projection so a world-space box fills the extent.
+   *
+   * `fitExtent` can only fit an object, and on a flat map the object it was
+   * given may be cut at the seam into pieces at opposite edges, so the box worth
+   * fitting is one the caller measured. Projected coordinates are the translate
+   * plus the scale times a fixed offset, so the box's centre keeps its offset
+   * through the rescale and the new translate puts it in the middle.
+   *
+   * @returns Whether it fitted: false, and the projection untouched, when there
+   *   is no box or the projection has no usable scale to rescale from.
+   */
+  private _fitBox(
+    box: WorldBounds | null,
+    x0: number,
+    y0: number,
+    x1: number,
+    y1: number,
+  ): boolean {
+    const p = this.projection
+    if (!p || !box || !this._fitted()) return false
+    const [[bx0, by0], [bx1, by1]] = box
+    const factor = Math.min((x1 - x0) / (bx1 - bx0), (y1 - y0) / (by1 - by0))
+    if (!(factor > 0) || !Number.isFinite(factor)) return false
+    const scale = p.scale()
+    if (!(scale > 0)) return false
+    const [tx, ty] = p.translate()
+    const ux = ((bx0 + bx1) / 2 - tx) / scale
+    const uy = ((by0 + by1) / 2 - ty) / scale
+    p.scale(scale * factor)
+    p.translate([(x0 + x1) / 2 - ux * scale * factor, (y0 + y1) / 2 - uy * scale * factor])
+    this.path = geoPath(p as never) as unknown as GeoPathLike
+    return true
+  }
+
+  /** Whether the last fit left the projection with a usable scale and translate. */
+  private _fitted(): boolean {
+    const p = this.projection
+    if (!p || typeof p.scale !== 'function') return true
+    const [tx, ty] = p.translate()
+    return Number.isFinite(p.scale()) && Number.isFinite(tx) && Number.isFinite(ty)
+  }
+
+  /**
+   * The world-space box worth framing for `object`: its bounds, except on a
+   * flat map where the object crosses the seam, where it is the side of the
+   * seam that holds most of it.
+   *
+   * A flat projection cuts geometry at its antimeridian, so Russia, Fiji or the
+   * Aleutians come out as pieces at opposite edges of the map and their planar
+   * bounds span its whole width. Framing that box zooms to the world and
+   * centres on the wrong ocean. The map cannot show both sides at once without
+   * turning, so the honest frame is the side a reader would recognise the
+   * place by: mainland Russia, Fiji's main islands, the United States without
+   * the tail of the Aleutians. Globes never need this, they turn instead.
+   */
+  frameBounds(object: unknown): WorldBounds | null {
+    return (this._crossesSeam(object) && this._seamSide(object)) || this.measure(object)
+  }
+
+  /**
+   * Whether this projection cuts `object` at its seam into pieces on both
+   * sides of the map.
+   *
+   * Only asked of flat projections whose seam is a meridian, the antimeridian
+   * turned by the projection's longitude: the ones where each piece lands
+   * wholly to one side of the central meridian's vertical line. A tilted sphere
+   * or a turned plane cuts along some other curve, and a globe clips to a
+   * circle, so those keep the plain bounds.
+   */
+  private _crossesSeam(object: unknown): boolean {
+    const p = this.projection
+    if (!p || !object || isSphere(object) || !this.rotatable) return false
+    if (isAzimuthal(this.projectionName) || this.projectionName === 'transverseMercator') {
+      return false
+    }
+    if (typeof p.clipExtent !== 'function') return false
+    if (typeof p.angle === 'function' && p.angle() !== 0) return false
+    const [lambda, phi, gamma] = this.rotation
+    if (phi !== 0 || gamma !== 0) return false
+    const [[west], [east]] = lonLatBounds(object)
+    if (!Number.isFinite(west) || !Number.isFinite(east)) return false
+    // geoBounds reports the smallest longitude range, with west > east when it
+    // runs through 180. All the way round means there is no side to choose.
+    const span = east >= west ? east - west : east - west + 360
+    if (span >= 359.999) return false
+    let start = wrapDegrees(west + lambda)
+    if (start >= 180) start -= 360
+    if (!(start + span > 180 + 1e-9)) return false
+    // `_seamSide` splits the plane at the central meridian, which is only the
+    // same as splitting at the seam when the object stays clear of the central
+    // meridian: then each half holds exactly one of the seam's pieces. An object
+    // that reaches across both (the world without Antarctica, Europe with all
+    // of Russia) would be cut in two hemispheres and lose one of them, so it
+    // keeps the plain bounds, the whole width, which is what it really spans.
+    return start > 0 && start + span < 360
+  }
+
+  /**
+   * The world-space bounds of whichever side of the central meridian holds
+   * more of `object`, or null when only one side holds any.
+   *
+   * Measured by letting d3 clip the projected geometry to each half of the
+   * plane, so the pieces are exactly the ones the map draws. On the Mercator
+   * family the halves stay inside the world square, which is the clip d3 uses
+   * there by default and which keeps a polar ring from measuring as infinite.
+   */
+  private _seamSide(object: unknown): WorldBounds | null {
+    const p = this.projection
+    const clipExtent = p?.clipExtent
+    if (!p || typeof clipExtent !== 'function') return null
+    const origin = this.project([-this.rotation[0], 0])
+    if (!origin) return null
+    const previous = clipExtent.call(p) as [[number, number], [number, number]] | null
+    const half = Math.PI * p.scale()
+    const far = 1e9
+    const [[ex0, ey0], [ex1, ey1]] =
+      previous ??
+      (isMercator(this.projectionName)
+        ? [
+            [origin[0] - half, origin[1] - half],
+            [origin[0] + half, origin[1] + half],
+          ]
+        : [
+            [-far, -far],
+            [far, far],
+          ])
+    const halves = [
+      [
+        [ex0, ey0],
+        [Math.min(origin[0], ex1), ey1],
+      ],
+      [
+        [Math.max(origin[0], ex0), ey0],
+        [ex1, ey1],
+      ],
+    ] as [[number, number], [number, number]][]
+    const boundsIn = (extent: [[number, number], [number, number]]) => {
+      clipExtent.call(p, extent)
+      const path = geoPath(p as never) as unknown as GeoPathLike
+      const b = path.bounds(object)
+      return { path, bounds: b && b.flat().every(Number.isFinite) ? (b as WorldBounds) : null }
+    }
+    const view = `${this._projectionKey}|${this.rotation.join(',')}`
+    const key = typeof object === 'object' && object !== null ? object : null
+    const known = key ? this._seamSides.get(key) : undefined
+    try {
+      // Chosen before, under this projection and turn: only its half is measured.
+      if (known?.view === view) return known.side < 0 ? null : boundsIn(halves[known.side]).bounds
+      const sides: { bounds: WorldBounds; size: number; side: number }[] = []
+      halves.forEach((extent, side) => {
+        const { path, bounds } = boundsIn(extent)
+        if (!bounds) return
+        // Area decides, so a sliver of the Aleutians cannot outvote Alaska.
+        // Lines and points have none, and fall back to the box they fill.
+        const size =
+          path.area(object) || (bounds[1][0] - bounds[0][0]) * (bounds[1][1] - bounds[0][1])
+        sides.push({ bounds, size, side })
+      })
+      const best = sides.length < 2 ? null : sides[0].size > sides[1].size ? sides[0] : sides[1]
+      if (key) this._seamSides.set(key, { view, side: best ? best.side : -1 })
+      return best ? best.bounds : null
+    } finally {
+      clipExtent.call(p, previous)
+    }
   }
 
   /**
@@ -365,35 +579,144 @@ export class Viewport {
   }
 
   /**
+   * The web-Mercator world square on screen, `x`, `y` of its top-left corner
+   * and its `size` in screen pixels. Null unless tiles line up with the
+   * projection (see `tileAligned`).
+   *
+   * This is the square a web map's tiles divide, and the one d3 clips an
+   * unturned Mercator to. Anything on screen outside it is off the map, which
+   * inverting the projection cannot say: d3 wraps a longitude past the world's
+   * edge back round to the far side, so a point left of the map reads as being
+   * on its right. Reading positions off the square instead is linear and exact.
+   */
+  worldSquare(): { x: number; y: number; size: number } | null {
+    if (!this.tileAligned || typeof this.projection?.scale !== 'function') return null
+    const origin = this.lonLatToScreen([0, 0])
+    if (!origin) return null
+    // d3's Mercator scale is pixels per radian, so the world is 2π of them wide.
+    const size = 2 * Math.PI * this.projection.scale() * this.camera.k
+    if (!(size > 0) || !Number.isFinite(size)) return null
+    return { x: origin[0] - size / 2, y: origin[1] - size / 2, size }
+  }
+
+  /**
    * The longitude and latitude range on screen, as `[[west, south], [east, north]]`.
    *
    * Sampled on a grid rather than read off the corners, because on a globe or
    * a conic the extremes are rarely at the corners, and a corner can be off the
-   * sphere altogether. Exact on Mercator, close elsewhere. Null when the
-   * projection cannot be inverted or nothing on screen is on the sphere.
+   * sphere altogether. A sample counts only if it projects back to where it was
+   * taken: a point off the map still inverts to *somewhere* (past the world's
+   * edge d3 wraps it to the far side, off a globe it lands on the limb), and
+   * one such sample used to stretch the range across the whole world.
+   *
+   * Exact on an unturned Mercator, close elsewhere. A view that runs across the
+   * antimeridian reports the full longitude range, -180 to 180, rather than a
+   * box with west greater than east: that keeps `west <= lon <= east` a test a
+   * host can trust to include everything on screen. Null when the projection
+   * cannot be inverted or nothing on screen is on the map.
    */
   visibleBounds(): [LonLat, LonLat] | null {
     if (!this.projection || typeof this.projection.invert !== 'function') return null
-    // On an unturned Mercator the screen's corners are its extremes, and the
-    // wrappers listen on every frame, so the common case is two inversions.
-    const steps = this.tileAligned ? 1 : 8
-    let west = Infinity
-    let east = -Infinity
-    let south = Infinity
-    let north = -Infinity
+    // On an unturned Mercator the world is a square on screen, and the wrappers
+    // listen on every frame, so the common case is a little arithmetic.
+    const square = this.worldSquare()
+    if (square) return this._visibleSquare(square)
+    const steps = 8
+    const sample = (point: ScreenPoint): LonLat | null => {
+      const ll = this.screenToLonLat(point)
+      const back = ll ? this.lonLatToScreen(ll) : null
+      if (!ll || !back) return null
+      return Math.abs(back[0] - point[0]) <= 1 && Math.abs(back[1] - point[1]) <= 1 ? ll : null
+    }
+    const at = (i: number, j: number): ScreenPoint => [
+      (this.width * i) / steps,
+      (this.height * j) / steps,
+    ]
+    const grid: (LonLat | null)[][] = []
+    for (let i = 0; i <= steps; i++) {
+      grid.push([])
+      for (let j = 0; j <= steps; j++) grid[i].push(sample(at(i, j)))
+    }
+    const kept = grid.flat().filter((ll): ll is LonLat => ll !== null)
+    // Where the map's edge crosses the grid, the last sample on the map can be
+    // an eighth of the screen short of it, so the edge is found by bisecting
+    // between that sample and its neighbour off the map.
+    const edge = (inside: ScreenPoint, outside: ScreenPoint) => {
+      let a = inside
+      let b = outside
+      let found: LonLat | null = null
+      for (let n = 0; n < 12; n++) {
+        const mid: ScreenPoint = [(a[0] + b[0]) / 2, (a[1] + b[1]) / 2]
+        const ll = sample(mid)
+        if (ll) {
+          found = ll
+          a = mid
+        } else {
+          b = mid
+        }
+      }
+      if (found) kept.push(found)
+    }
     for (let i = 0; i <= steps; i++) {
       for (let j = 0; j <= steps; j++) {
-        const ll = this.screenToLonLat([(this.width * i) / steps, (this.height * j) / steps])
-        if (!ll) continue
-        const lon = Math.max(-180, Math.min(180, ll[0]))
-        const lat = Math.max(-90, Math.min(90, ll[1]))
-        if (lon < west) west = lon
-        if (lon > east) east = lon
-        if (lat < south) south = lat
-        if (lat > north) north = lat
+        for (const [di, dj] of [
+          [1, 0],
+          [0, 1],
+        ]) {
+          const ni = i + di
+          const nj = j + dj
+          if (ni > steps || nj > steps) continue
+          const here = grid[i][j]
+          const there = grid[ni][nj]
+          if (here && !there) edge(at(i, j), at(ni, nj))
+          else if (!here && there) edge(at(ni, nj), at(i, j))
+        }
       }
     }
-    return Number.isFinite(west) ? [[west, south], [east, north]] : null
+    if (!kept.length) return null
+    const lons = kept.map((ll) => ll[0])
+    let south = Infinity
+    let north = -Infinity
+    for (const [, value] of kept) {
+      const lat = Math.max(-90, Math.min(90, value))
+      if (lat < south) south = lat
+      if (lat > north) north = lat
+    }
+    // Unwrapped about the middle of the view, so samples either side of the
+    // antimeridian land next to each other rather than at opposite ends.
+    const centre = this.center()
+    const ref = centre && Number.isFinite(centre[0]) ? centre[0] : lons[0]
+    let west = Infinity
+    let east = -Infinity
+    for (const lon of lons) {
+      const unwrapped = ref + wrapDegrees(lon - ref)
+      if (unwrapped < west) west = unwrapped
+      if (unwrapped > east) east = unwrapped
+    }
+    if (west < -180 || east > 180) {
+      west = -180
+      east = 180
+    }
+    return [
+      [west, south],
+      [east, north],
+    ]
+  }
+
+  /** `visibleBounds` on an unturned Mercator, read off the world square. */
+  private _visibleSquare(square: { x: number; y: number; size: number }): [LonLat, LonLat] | null {
+    const left = Math.max(0, square.x)
+    const right = Math.min(this.width, square.x + square.size)
+    const top = Math.max(0, square.y)
+    const bottom = Math.min(this.height, square.y + square.size)
+    if (!(right > left) || !(bottom > top)) return null
+    const lon = (sx: number) => ((sx - square.x) / square.size) * 360 - 180
+    const lat = (sy: number) =>
+      (Math.atan(Math.sinh(Math.PI * (1 - (2 * (sy - square.y)) / square.size))) * 180) / Math.PI
+    return [
+      [lon(left), lat(bottom)],
+      [lon(right), lat(top)],
+    ]
   }
 
   /**
@@ -447,6 +770,32 @@ export class Viewport {
   subObserver(): LonLat {
     return [-this.rotation[0], -this.rotation[1]]
   }
+}
+
+/**
+ * `geoBounds` per object, remembered. A lon/lat box is geography alone, with
+ * no projection, size or turn in it, and the seam test asks for it on every fit,
+ * so a render, an update and each frame of a drag-resize used to walk every
+ * vertex of the map once more for the same answer. Keyed weakly by the object:
+ * the collections fitted here are built by the geo normaliser and never edited
+ * afterwards, and one that is dropped takes its entry with it.
+ */
+const LON_LAT_BOUNDS = new WeakMap<object, [LonLat, LonLat]>()
+
+function lonLatBounds(object: unknown): [LonLat, LonLat] {
+  if (typeof object !== 'object' || object === null) {
+    return geoBounds(object as never) as [LonLat, LonLat]
+  }
+  let bounds = LON_LAT_BOUNDS.get(object)
+  if (!bounds) {
+    bounds = geoBounds(object as never) as [LonLat, LonLat]
+    LON_LAT_BOUNDS.set(object, bounds)
+  }
+  return bounds
+}
+
+function isSphere(object: unknown): boolean {
+  return (object as { type?: unknown } | null)?.type === 'Sphere'
 }
 
 /** Fold a longitude into (-180, 180], so a spin never accumulates unbounded. */

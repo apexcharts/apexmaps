@@ -38,6 +38,7 @@ import { markerPath, isPointAnchored } from '../renderers/Shapes'
 import type { SvgRenderer } from '../renderers/SvgRenderer'
 import { estimateTextWidth, type Box } from './Labels'
 import type { Viewport } from '../geo/Viewport'
+import { projectVisible } from '../geo/Placement'
 import type {
   AnnotationConnector,
   AnnotationLabel,
@@ -139,10 +140,11 @@ export class Annotations {
         )
         return
       }
-      const world = this.viewport.project(at as LonLat)
+      const world = projectVisible(this.viewport, at as LonLat)
       // A clipped anchor is not an error: an orthographic projection legitimately
       // hides half the earth, and the annotation reappears when it is rotated
-      // back into view.
+      // back into view. The projection's own point call does not clip, which is
+      // why this asks `projectVisible` rather than `project`.
       if (!world) return
       this.resolved.push({
         id: annotation.id ?? `point-${i}`,

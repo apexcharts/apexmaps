@@ -24,7 +24,8 @@ import { resolveJoin } from '../data/Join'
 import { createScale, Scale } from '../scales/Scale'
 import { createSizeScale, SizeScale } from '../scales/SizeScale'
 import type { JoinResult } from '../data/Join'
-import { Viewport } from '../geo/Viewport'
+import type { Viewport } from '../geo/Viewport'
+import { projectVisible, regionAnchor } from '../geo/Placement'
 import type {
   BubbleDatum,
   BubbleSeriesOptions,
@@ -36,10 +37,13 @@ import type {
 } from '../types'
 import type { SymbolSpec } from '../renderers/SvgRenderer'
 import { readNumber, readText } from './accessors'
+import { RowKeys } from './keys'
 
 const DEFAULT_COLOR = '#008FFB'
 
 export interface BubbleItem extends MarkItem {
+  /** The key its element is kept under; see `series/keys`. `key` is the page's. */
+  markKey: string
   lonLat: LonLat
   world: WorldPoint | null
   radius: number | null
@@ -109,19 +113,19 @@ export class BubbleSeries {
       })
     }
 
-    const centroidByDatum = new Map<unknown, { lonLat: LonLat; world: WorldPoint }>()
+    const centroidByDatum = new Map<unknown, { lonLat: LonLat; world: WorldPoint | null }>()
     if (this.join) {
       for (const feature of geo.features) {
         const datum = this.join.byFeatureIndex.get(feature.index)
         if (datum == null) continue
-        // Centroid in lon/lat, so the bubble survives a projection change.
-        const lonLat = Viewport.centroid({
-          type: 'Feature',
-          geometry: feature.geometry,
-          properties: {},
-        })
-        const world = viewport.project(lonLat)
-        if (world) centroidByDatum.set(datum, { lonLat, world })
+        // Anchor in lon/lat, so the bubble survives a projection change, and on
+        // the region's largest part, so it sits where the region's label does.
+        const lonLat = regionAnchor(feature.geometry)
+        // A region the projection cannot place at all has no position. One that
+        // is only behind a globe right now keeps its lon/lat, so the bubble
+        // appears once the region turns into view instead of never.
+        if (!viewport.project(lonLat)) continue
+        centroidByDatum.set(datum, { lonLat, world: projectVisible(viewport, lonLat) })
       }
     }
 
@@ -131,6 +135,8 @@ export class BubbleSeries {
     let missingPosition = 0
 
     const resolved: BubbleItem[] = []
+    // See `series/keys`: a shared name must not collapse two rows into one mark.
+    const keys = new RowKeys(rows, (i) => `${this.id}-${i}`)
     rows.forEach((datum, i) => {
       const value = readNumber(datum, valueField)
       values.push(value)
@@ -139,7 +145,7 @@ export class BubbleSeries {
       colorValues.push(colorValue)
 
       let lonLat = coordinatesOf(datum)
-      let world = lonLat ? viewport.project(lonLat) : null
+      let world = lonLat ? projectVisible(viewport, lonLat) : null
 
       if (!lonLat) {
         const centroid = centroidByDatum.get(datum)
@@ -155,7 +161,7 @@ export class BubbleSeries {
       }
 
       resolved.push({
-        key: String(readText(datum, 'id') ?? readText(datum, 'name') ?? `${this.id}-${i}`),
+        ...keys.at(i),
         name: readText(datum, 'name'),
         value,
         colorValue,
@@ -166,6 +172,9 @@ export class BubbleSeries {
         radius: null,
       })
     })
+
+    const repeated = keys.warning('bubble')
+    if (repeated) this.warnings.push(repeated)
 
     if (missingPosition) {
       this.warnings.push(
@@ -205,7 +214,7 @@ export class BubbleSeries {
   /** Recompute world positions after a projection change. */
   reproject(viewport: Viewport): void {
     for (const item of this.items) {
-      item.world = viewport.project(item.lonLat)
+      item.world = projectVisible(viewport, item.lonLat)
       item.anchor = item.world ?? undefined
     }
   }
@@ -233,7 +242,7 @@ export class BubbleSeries {
     this.items.forEach((item, i) => {
       if (!item.world || item.radius == null || this.isMuted(item)) return
       out.push({
-        key: item.key,
+        key: item.markKey,
         item: i,
         world: item.world,
         radius: item.radius,

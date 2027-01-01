@@ -100,7 +100,15 @@ function zeroAnchoredBreaks(
   if (type === 'jenks' || type === 'naturalBreaks') {
     const a = jenksBreaks(negatives, below)
     const b = jenksBreaks(positives, above)
-    return { breaks: [...a.breaks, 0, ...b.breaks], below, sampled: a.sampled || b.sampled }
+    // Jenks gives a side with too few distinct values fewer classes than it was
+    // asked for, so the count below zero is what it returned, not what was
+    // shared out. The colours are split on this count, and a stale one would
+    // paint classes above zero from the side below it.
+    return {
+      breaks: [...a.breaks, 0, ...b.breaks],
+      below: a.breaks.length + 1,
+      sampled: a.sampled || b.sampled,
+    }
   }
   return {
     breaks: [...quantileBreaks(negatives, below), 0, ...quantileBreaks(positives, above)],
@@ -198,9 +206,7 @@ export function jenksBreaks(
   classes: number,
   maxSample = 2000,
 ): { breaks: number[]; sampled: boolean } {
-  if (sorted.length <= classes || classes < 2) {
-    return { breaks: quantileBreaks(sorted, classes), sampled: false }
-  }
+  if (classes < 2) return { breaks: quantileBreaks(sorted, classes), sampled: false }
 
   let values = sorted
   let sampled = false
@@ -210,6 +216,18 @@ export function jenksBreaks(
     for (let i = 0; i < maxSample; i++) values[i] = sorted[Math.round(i * stride)]
     sampled = true
   }
+
+  // With no more distinct values than classes, the optimal classification is
+  // already known: one class per value, at zero variance. The search below
+  // cannot find it, because tied values make every split cost nothing, so it
+  // lets a single leading value soak up classes and its backtrack walks off the
+  // front of the array (all-equal values threw; small counts put `undefined`
+  // among the breaks). Counting rows instead of distinct values missed exactly
+  // the low-cardinality data, such as hexbin counts, where this happens. The
+  // result has fewer breaks than asked for, which every caller sizes its colours
+  // from, rather than duplicate breaks that would only be empty classes.
+  const distinct = values.filter((v, i) => i === 0 || v !== values[i - 1])
+  if (distinct.length <= classes) return { breaks: distinct.slice(1), sampled }
 
   const n = values.length
   const k = classes
@@ -249,7 +267,9 @@ export function jenksBreaks(
   const breaks: number[] = []
   let end = n
   for (let j = k; j >= 2; j--) {
-    const start = mat1[end][j] - 1
+    // Never below the second value: a class limit at index 0 leaves nothing for
+    // the classes still to come, and the step after it would read `mat1[-1]`.
+    const start = Math.max(1, mat1[end][j] - 1)
     breaks.unshift(values[start])
     end = start
   }
@@ -266,6 +286,32 @@ export function niceDomain([min, max]: [number, number]): [number, number] {
   const span = max - min
   const step = Math.pow(10, Math.floor(Math.log10(span / 4)))
   return [Math.floor(min / step) * step, Math.ceil(max / step) * step]
+}
+
+/**
+ * Round a positive log domain outward, to powers of ten when it has to.
+ *
+ * The linear rounding floors any data whose minimum is small against its span
+ * to zero, which a log axis cannot hold: [1, 10000] became [0, 10000], the ramp
+ * was then stretched over thirteen decades down to its 1e-9 floor, every area
+ * landed in its dark third, and the legend started at "0". A log axis is even
+ * in decades, so decades are the round numbers to fall back on then.
+ *
+ * Only then, though. Whole decades around data that spans less than one put
+ * the data in a sliver of the ramp: [1000, 1200] rounded to [1000, 10000] gave
+ * every area one of the palest few colours and a legend running to 10000, a
+ * value no area has. When the linear rounding stays above zero it is a fine
+ * log domain too, and it keeps the ends of the data at the ends of the ramp.
+ * A single value, whose decades would meet, takes the decade below it so it
+ * still sits on a real ramp.
+ */
+function niceLogDomain([min, max]: [number, number]): [number, number] {
+  if (!Number.isFinite(min) || !Number.isFinite(max) || min <= 0) return [min, max]
+  const linear = niceDomain([min, max])
+  if (linear[0] > 0) return linear
+  const lo = Math.pow(10, Math.floor(Math.log10(min)))
+  const hi = Math.pow(10, Math.ceil(Math.log10(max)))
+  return hi > lo ? [lo, hi] : [lo / 10, hi]
 }
 
 export function formatNumber(v: number): string {
@@ -372,7 +418,9 @@ export class Scale {
     let domain: [number, number] = options.domain
       ? [options.domain[0], options.domain[1]]
       : [dataMin, dataMax]
-    if (wantsNice && !options.domain) domain = niceDomain(domain)
+    if (wantsNice && !options.domain) {
+      domain = this.type === 'log' && domain[0] > 0 ? niceLogDomain(domain) : niceDomain(domain)
+    }
     this.domain = domain
 
     const paletteName =
@@ -438,7 +486,7 @@ export class Scale {
         )
       }
       this.breaks = breaks
-      this.colors = zeroAnchoredColors(stops, below, classes - below, domain)
+      this.colors = zeroAnchoredColors(stops, below, breaks.length + 1 - below, domain)
     } else if (this.continuous) {
       this.breaks = []
       this.colors = sampleRamp(stops, Math.max(2, classes), this._rampWindow())
@@ -551,11 +599,18 @@ export class Scale {
     return counts
   }
 
-  /** Class index for a value. */
-  classIndex(value: number): number {
+  /**
+   * Class index for a value. On an ordinal scale that is the category's index,
+   * the same index its legend entry toggles; there are no breaks to walk, so
+   * without this every category answered 0 and muting one entry muted them all.
+   * A category the scale never saw is -1, which no legend entry mutes.
+   */
+  classIndex(value: number | string): number {
+    if (this.isOrdinal) return this.categories.indexOf(String(value))
     const { breaks } = this
+    const n = Number(value)
     let i = 0
-    while (i < breaks.length && value >= breaks[i]) i++
+    while (i < breaks.length && n >= breaks[i]) i++
     return i
   }
 
@@ -681,7 +736,9 @@ export class Scale {
     }
     const [lo, hi] = this.domain
     let t = hi === lo ? 0.5 : (n - lo) / (hi - lo)
-    if (this.type === 'log') {
+    // A log domain of one value has no ratio to divide by; it keeps the midpoint
+    // the linear case gives it rather than a NaN that resolves to no colour.
+    if (this.type === 'log' && hi !== lo) {
       const safeLo = Math.max(lo, 1e-9)
       const safeN = Math.max(n, 1e-9)
       t = Math.log(safeN / safeLo) / Math.log(Math.max(hi, 1e-9) / safeLo)

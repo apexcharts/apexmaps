@@ -127,8 +127,27 @@ export function interpolateZoom(
 
   let interpolator: ZoomInterpolator
 
-  if (d2 < 1e-12 || rho <= 0) {
-    // Pure zoom (or arc disabled): geometric interpolation of scale.
+  if (!(rho > 0)) {
+    // Arc disabled (`curve: 0`, or anything that is not a positive number): a
+    // straight pan with the scale interpolated geometrically. Kept apart from
+    // the pure-zoom branch below because that one divides by rho, and a zero
+    // there is an infinite path length, a move that never lands, and NaN scales
+    // on the way.
+    const S = Math.log(w1 / w0) || 0
+    interpolator = ((t: number) => [
+      ux0 + t * dx,
+      uy0 + t * dy,
+      w0 * Math.exp(t * S),
+    ]) as ZoomInterpolator
+    // A straight line has no natural length of its own worth timing: counted in
+    // view widths it grows with the distance, so a pan across a zoomed-in map
+    // could take minutes. It takes as long as the default curved flight between
+    // the same two views instead, which already answers "how far is this, to a
+    // reader" and grows only with the log of the distance. Same-zoom pans get a
+    // natural time rather than none, and `curve` changes the path, not the pace.
+    interpolator.duration = interpolateZoom(p0, p1, RHO_DEFAULT).duration
+  } else if (d2 < 1e-12) {
+    // Pure zoom: geometric interpolation of scale.
     const S = Math.log(w1 / w0) / rho || 0
     interpolator = ((t: number) => [
       ux0 + t * dx,
@@ -270,7 +289,7 @@ export class Camera {
     if (!next && !move.rotation) return Promise.resolve()
 
     const duration = target.duration ?? 400
-    if (duration <= 0 || prefersReducedMotion()) {
+    if (!isPlayable(duration) || prefersReducedMotion()) {
       this.jumpTo(target)
       return Promise.resolve()
     }
@@ -339,6 +358,13 @@ export class Camera {
     const speed = target.speed ?? this.options.speed
     const natural = Math.max(interp.duration, spin)
     const duration = target.duration ?? Math.max(240, natural / speed)
+    // `duration: 0` is how a caller says "no animation", and `easeTo` has always
+    // honoured it. Run as a flight it divides zero by zero on the first frame and
+    // writes NaN into the camera for good, so it lands the way `easeTo` does.
+    if (!isPlayable(duration)) {
+      this.jumpTo(target)
+      return Promise.resolve()
+    }
     const ease = resolveEase(target.ease ?? 'cubicInOut')
 
     return this._run(duration, (t) => {
@@ -493,6 +519,13 @@ export class Camera {
 
   private _run(duration: number, step: (t: number) => void): Promise<void> {
     this.stop()
+    // The last line of defence for the moves above: a zero, negative or NaN
+    // duration makes `t` NaN or negative forever, which is either a NaN camera
+    // or a frame loop and a promise that never end. Land at once instead.
+    if (!isPlayable(duration)) {
+      step(1)
+      return Promise.resolve()
+    }
     return new Promise<void>((resolve) => {
       this._resolve = resolve
       // Wall-clock start is captured from the first frame's timestamp so the
@@ -514,6 +547,11 @@ export class Camera {
       this._raf = requestAnimationFrame(tick)
     })
   }
+}
+
+/** Whether a duration can be animated over: positive and finite, so not NaN. */
+function isPlayable(duration: number): boolean {
+  return duration > 0 && Number.isFinite(duration)
 }
 
 function clamp(v: number, lo: number, hi: number): number {

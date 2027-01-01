@@ -28,7 +28,8 @@ import { readableOn } from '../scales/Color'
 import { clusterPoints, clusterLevel, levelScale } from '../geo/Cluster'
 import type { Cluster } from '../geo/Cluster'
 import type { JoinResult } from '../data/Join'
-import { Viewport } from '../geo/Viewport'
+import type { Viewport } from '../geo/Viewport'
+import { projectVisible, regionAnchor } from '../geo/Placement'
 import { markerPath, isPointAnchored } from '../renderers/Shapes'
 import type {
   ClusterOptions,
@@ -42,6 +43,7 @@ import type {
 } from '../types'
 import type { MarkSpec } from '../renderers/SvgRenderer'
 import { readNumber, readText } from './accessors'
+import { RowKeys } from './keys'
 
 const DEFAULT_COLOR = '#008FFB'
 const DEFAULT_SIZE = 10
@@ -50,6 +52,8 @@ const DEFAULT_CLUSTER_MAX_ZOOM = 8
 const DEFAULT_CLUSTER_SIZE: [number, number] = [15, 30]
 
 export interface MarkerItem extends MarkItem {
+  /** The key its element is kept under; see `series/keys`. `key` is the page's. */
+  markKey: string
   lonLat: LonLat
   world: WorldPoint | null
   shape: MarkerShape
@@ -132,18 +136,17 @@ export class MarkerSeries {
       })
     }
 
-    const centroidByDatum = new Map<unknown, { lonLat: LonLat; world: WorldPoint }>()
+    const centroidByDatum = new Map<unknown, { lonLat: LonLat; world: WorldPoint | null }>()
     if (this.join) {
       for (const feature of geo.features) {
         const datum = this.join.byFeatureIndex.get(feature.index)
         if (datum == null) continue
-        const lonLat = Viewport.centroid({
-          type: 'Feature',
-          geometry: feature.geometry,
-          properties: {},
-        })
-        const world = viewport.project(lonLat)
-        if (world) centroidByDatum.set(datum, { lonLat, world })
+        const lonLat = regionAnchor(feature.geometry)
+        // A region the projection cannot place at all has no position. One that
+        // is only behind a globe right now keeps its lon/lat, so the marker
+        // appears once the region turns into view instead of never.
+        if (!viewport.project(lonLat)) continue
+        centroidByDatum.set(datum, { lonLat, world: projectVisible(viewport, lonLat) })
       }
     }
 
@@ -152,9 +155,11 @@ export class MarkerSeries {
     const categories: string[] = []
     let missingPosition = 0
 
+    // See `series/keys`: a shared name must not collapse two rows into one mark.
+    const keys = new RowKeys(rows, (i) => `${this.id}-${i}`)
     rows.forEach((datum, i) => {
       let lonLat = coordinatesOf(datum)
-      let world = lonLat ? viewport.project(lonLat) : null
+      let world = lonLat ? projectVisible(viewport, lonLat) : null
 
       if (!lonLat) {
         const centroid = centroidByDatum.get(datum)
@@ -173,7 +178,7 @@ export class MarkerSeries {
       categories.push(category ?? '')
 
       this.items.push({
-        key: String(readText(datum, 'id') ?? readText(datum, 'name') ?? `${this.id}-${i}`),
+        ...keys.at(i),
         name: readText(datum, 'name'),
         value: readNumber(datum, valueField),
         datum,
@@ -185,6 +190,9 @@ export class MarkerSeries {
         category,
       })
     })
+
+    const repeated = keys.warning('marker')
+    if (repeated) this.warnings.push(repeated)
 
     if (missingPosition) {
       this.warnings.push(
@@ -211,7 +219,7 @@ export class MarkerSeries {
   /** Recompute world positions after a projection change, and drop the cache. */
   reproject(viewport: Viewport): void {
     for (const item of this.items) {
-      item.world = viewport.project(item.lonLat)
+      item.world = projectVisible(viewport, item.lonLat)
       item.anchor = item.world ?? undefined
     }
     this.cachedValid = false
@@ -329,7 +337,7 @@ export class MarkerSeries {
       if (cluster.count === 1) {
         const item = this.items[cluster.members[0]]
         return {
-          key: item.key,
+          key: item.markKey,
           item: cluster.members[0],
           cluster: -1,
           world: cluster.world,

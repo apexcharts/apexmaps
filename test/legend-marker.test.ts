@@ -1,4 +1,6 @@
 // @vitest-environment jsdom
+import { readFileSync } from 'node:fs'
+import { resolve } from 'node:path'
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest'
 
 import ApexMaps from '../src/ApexMaps'
@@ -84,6 +86,19 @@ async function render(options: Record<string, unknown> = {}) {
 function sizeContainer(width: number, height = 400) {
   el.getBoundingClientRect = () =>
     ({ width, height, top: 0, left: 0, right: width, bottom: height }) as DOMRect
+}
+
+/**
+ * The real stylesheet, in the document. The bundle's own copy is empty under
+ * Vitest, and the layout rules below are cascade facts: which class turns which
+ * declaration on. jsdom matches selectors and cascades declarations even though
+ * it lays nothing out, so `getComputedStyle` can answer for them.
+ */
+function withStylesheet(): () => void {
+  const style = document.createElement('style')
+  style.textContent = readFileSync(resolve(process.cwd(), 'src/ApexMaps.css'), 'utf8')
+  document.head.appendChild(style)
+  return () => style.remove()
 }
 
 const marker = () => el.querySelector('.apexmaps-legend-marker') as HTMLElement
@@ -309,6 +324,95 @@ describe('legend.position', () => {
     }
   })
 
+  /**
+   * A percentage height is a share of the container, and the legend row is in
+   * the container too. The plot used to take the whole height and the legend
+   * went on top of it: past the bottom of a fixed-height card, or, while the
+   * root wrapped its column, into a second column beside the map. jsdom lays
+   * nothing out, so the legend is given the 48px a browser would give it.
+   */
+  it('leaves room for a top or bottom legend under a percentage height', async () => {
+    const real = HTMLElement.prototype.getBoundingClientRect
+    const spy = vi
+      .spyOn(HTMLElement.prototype, 'getBoundingClientRect')
+      .mockImplementation(function (this: HTMLElement) {
+        if (!this.classList.contains('apexmaps-legend')) return real.call(this)
+        return { width: 800, height: 48, top: 312, left: 0, right: 800, bottom: 360 } as DOMRect
+      })
+    try {
+      for (const [position, height] of [
+        ['bottom', '312px'],
+        ['top', '312px'],
+        ['right', '360px'],
+      ]) {
+        sizeContainer(800, 360)
+        await render({ chart: { width: '100%', height: '100%' }, legend: { position } })
+        expect(plot().style.height, position).toBe(height)
+        expect(map!.viewport.height, position).toBe(parseInt(height))
+        map?.destroy()
+        map = null
+      }
+
+      // A pixel height is the plot's own, legend or not.
+      sizeContainer(800, 360)
+      await render({ chart: { width: '100%', height: 300 }, legend: { position: 'bottom' } })
+      expect(plot().style.height).toBe('300px')
+    } finally {
+      spy.mockRestore()
+    }
+  })
+
+  /**
+   * Only a side legend shares a row with the plot, and only a row needs to wrap
+   * (the breadcrumb takes a line of its own above both). A column that wrapped
+   * turned a plot too tall for its container into a second column of legend
+   * beside it, outside the container, rather than overflowing downward the
+   * way any other block does.
+   */
+  it('wraps the root only while a legend is at the side', async () => {
+    const unstyle = withStylesheet()
+    try {
+      await render({ chart: { width: '100%', height: 300 }, legend: { position: 'bottom' } })
+      expect(getComputedStyle(el).flexWrap).toBe('nowrap')
+
+      await map!.updateOptions({ legend: { position: 'top' } } as never)
+      expect(getComputedStyle(el).flexWrap).toBe('nowrap')
+
+      await map!.updateOptions({ legend: { position: 'right' } } as never)
+      expect(getComputedStyle(el).flexWrap).toBe('wrap')
+    } finally {
+      unstyle()
+    }
+  })
+
+  /**
+   * A flex item's and a `1fr` grid track's minimum width is their content's,
+   * and a fluid map's content is a plot sized in pixels from the last measure.
+   * So the container could grow but never shrink again, and the map pushed its
+   * siblings out of the layout. A percentage width is a share of the container
+   * and cannot also set its minimum; a pixel width still does, as any fixed-size
+   * content does.
+   */
+  it('lets a container holding a fluid-width map shrink as a flex or grid item', async () => {
+    const unstyle = withStylesheet()
+    try {
+      await render({ chart: { width: '100%', height: 300 } })
+      expect(getComputedStyle(el).minWidth).toBe('0px')
+
+      await map!.updateOptions({ chart: { width: 400 } } as never)
+      expect(getComputedStyle(el).minWidth).not.toBe('0px')
+
+      await map!.updateOptions({ chart: { width: '80%' } } as never)
+      expect(getComputedStyle(el).minWidth).toBe('0px')
+
+      // Nothing of the map's is left on a container it has let go of.
+      map!.destroy()
+      expect(getComputedStyle(el).minWidth).not.toBe('0px')
+    } finally {
+      unstyle()
+    }
+  })
+
   it('relayouts when the container shrinks by part of a pixel', async () => {
     let notify = () => {}
     vi.stubGlobal(
@@ -349,6 +453,156 @@ describe('legend.position', () => {
 
     await map!.updateOptions({ legend: { position: 'bottom' } } as never)
     expect(plot().style.width).toBe('800px')
+  })
+
+  /**
+   * The legend is measured off the page, and until it redraws it is still the
+   * shape of wherever it was last drawn: a side legend is a tall column, and
+   * only after the draw is it the one row it becomes at the top or bottom. So
+   * every path that moves, shows or hides a top or bottom row has to measure
+   * again once that row is drawn, or a percentage-height plot is sized for a
+   * legend that is no longer there. The mock gives the legend the height its
+   * own markup would have in a browser: 300px while drawn as a side column,
+   * 48px as a row.
+   */
+  describe('under a percentage height, once the legend row is drawn', () => {
+    let spy: { mockRestore(): void }
+    beforeEach(() => {
+      const real = HTMLElement.prototype.getBoundingClientRect
+      spy = vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(function (
+        this: HTMLElement,
+      ) {
+        if (!this.classList.contains('apexmaps-legend')) return real.call(this)
+        const column =
+          this.classList.contains('apexmaps-legend--left') ||
+          this.classList.contains('apexmaps-legend--right')
+        const height = column ? 300 : 48
+        return {
+          width: column ? 180 : 800,
+          height,
+          top: 0,
+          left: 0,
+          right: 0,
+          bottom: height,
+        } as DOMRect
+      })
+    })
+    afterEach(() => spy.mockRestore())
+
+    const fluid = { chart: { width: '100%', height: '100%' } }
+
+    it('sizes the plot for the row a side legend becomes', async () => {
+      sizeContainer(800, 360)
+      await render({ ...fluid, legend: { position: 'right' } })
+      expect(plot().style.height).toBe('360px')
+
+      await map!.updateOptions({ legend: { position: 'bottom' } } as never)
+      expect(plot().style.height).toBe('312px')
+      expect(map!.viewport.height).toBe(312)
+
+      await map!.updateOptions({ legend: { position: 'left' } } as never)
+      expect(plot().style.height).toBe('360px')
+
+      await map!.updateOptions({ legend: { position: 'top' } } as never)
+      expect(plot().style.height).toBe('312px')
+    })
+
+    it('takes the row back and gives it up when the legend is shown and hidden', async () => {
+      sizeContainer(800, 360)
+      await render({ ...fluid, legend: { show: false, position: 'bottom' } })
+      expect(plot().style.height).toBe('360px')
+
+      await map!.updateOptions({ legend: { show: true } } as never)
+      expect(plot().style.height).toBe('312px')
+
+      await map!.updateOptions({ legend: { show: false } } as never)
+      expect(plot().style.height).toBe('360px')
+    })
+
+    it('sizes both axes in one pass when a responsive rule moves the legend', async () => {
+      let notify = () => {}
+      vi.stubGlobal(
+        'ResizeObserver',
+        class {
+          constructor(cb: () => void) {
+            notify = cb
+          }
+          observe() {}
+          disconnect() {}
+        },
+      )
+      sizeContainer(1000, 360)
+      await render({
+        ...fluid,
+        legend: { position: 'right' },
+        responsive: [{ breakpoint: 700, options: { legend: { position: 'bottom' } } }],
+      })
+      expect(plot().style.width).toBe('820px')
+      expect(plot().style.height).toBe('360px')
+
+      sizeContainer(600, 360)
+      notify()
+      await new Promise((r) => setTimeout(r, 10))
+      expect(map!.config.legend.position).toBe('bottom')
+      expect(plot().style.width).toBe('600px')
+      expect(plot().style.height).toBe('312px')
+    })
+  })
+
+  /**
+   * Breakpoints are matched against the width the map is given, before a side
+   * legend takes its column out of it. Matched against the plot's width, which
+   * is what is left beside the legend, a rule decided the very width it was
+   * matched on: at 700px the 900px rule put the legend at the side, the 520px
+   * plot beside it matched the 560px rule, which put the legend at the bottom,
+   * and the 700px plot under it matched only the 900px rule again. Each turn is
+   * a relayout and a size change the observer hears, so a browser flipped the
+   * legend about 120 times a second, forever.
+   */
+  it('settles when one responsive rule moves the legend out of the way of another', async () => {
+    let notify = () => {}
+    vi.stubGlobal(
+      'ResizeObserver',
+      class {
+        constructor(cb: () => void) {
+          notify = cb
+        }
+        observe() {}
+        disconnect() {}
+      },
+    )
+    sizeContainer(700, 300)
+    await render({
+      chart: { width: '100%', height: 300 },
+      responsive: [
+        { breakpoint: 560, options: { legend: { position: 'bottom' } } },
+        { breakpoint: 900, options: { legend: { position: 'right' } } },
+      ],
+    })
+    expect(map!.config.legend.position).toBe('right')
+    expect(plot().style.width).toBe('520px')
+
+    // A browser notifies after every relayout that changed the map's box, so a
+    // layout that does not settle keeps relayouting here as it would there.
+    let relayouts = 0
+    map!.on('resized', () => relayouts++)
+    for (let i = 0; i < 6; i++) {
+      notify()
+      await new Promise((r) => setTimeout(r, 5))
+    }
+    expect(relayouts).toBe(0)
+    expect(map!.config.legend.position).toBe('right')
+    expect(plot().style.width).toBe('520px')
+
+    // Narrower still, the phone rule is the one written for this width.
+    sizeContainer(500, 300)
+    for (let i = 0; i < 6; i++) {
+      notify()
+      await new Promise((r) => setTimeout(r, 5))
+    }
+    expect(relayouts).toBe(1)
+    expect(map!.config.legend.position).toBe('bottom')
+    expect(plot().style.width).toBe('500px')
   })
 
   it('runs the bar bottom-to-top on a side legend, and moves the marker in y', async () => {

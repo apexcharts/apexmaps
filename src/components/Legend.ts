@@ -86,7 +86,17 @@ export class Legend {
 
   /** Render one section per series that has something to explain. */
   render(sections: LegendSection[]): void {
-    if (this.options.show === false) return
+    // Hidden after a first render (`updateOptions`, or a responsive rule for a
+    // narrow screen) has a legend on screen already, and returning early left it
+    // there: clickable, and with the root's layout class gone, laid out outside
+    // the map. The muted classes are kept, as they are when a legend empties, so
+    // showing it again brings back what the reader had switched off.
+    if (this.options.show === false) {
+      remove(this.el)
+      this.el = null
+      this.bars.clear()
+      return
+    }
 
     const meaningful = sections.filter(
       (s) => (s.items && s.items.length) || (s.sizes && s.sizes.length) || s.gradient?.length,
@@ -148,6 +158,9 @@ export class Legend {
         : this.options.style
 
     if (style === 'gradient' && section.gradient?.length) {
+      // The stylesheet gives this section its width, because the bar inside it
+      // has none of its own; see `.apexmaps-legend-section--gradient`.
+      wrap.classList.add('apexmaps-legend-section--gradient')
       wrap.appendChild(
         this.gradientBar(items, section.gradient, section.seriesIndex ?? 0, section.zero),
       )

@@ -290,6 +290,30 @@ describe('geo.tiles', () => {
     expect(tiles().length).toBeGreaterThan(0)
   })
 
+  it('exports the basemap land opaque, since the tiles it gave way to stay behind', async () => {
+    await build()
+    await flush()
+    loadAll()
+    expect(el.classList.contains('apexmaps--tiles')).toBe(true)
+    // What the stylesheet's tiles rule computes to in a browser. Stood in for by
+    // hand because jsdom may or may not resolve it, and the export reads computed
+    // values either way.
+    const land = el.querySelector<SVGElement>(
+      ".apexmaps-series[data-series='base'] .apexmaps-feature",
+    )!
+    land.style.setProperty('fill-opacity', '0')
+
+    // Read back through the HTML parser: jsdom's serializer writes the root's
+    // xmlns twice, which its XML parser then rejects.
+    const doc = document.createElement('div')
+    doc.innerHTML = serializeSvg(map.renderer.root).replace(/^<\?xml[^>]*>\s*/, '')
+    const exported = doc.querySelector(".apexmaps-series[data-series='base'] .apexmaps-feature")!
+    expect(exported).not.toBeNull()
+    expect(exported.getAttribute('style') ?? '').not.toMatch(/fill-opacity:\s*0(?![.\d])/)
+    // The live land keeps its transparency, so the streets still show through.
+    expect(land.style.getPropertyValue('fill-opacity')).toBe('0')
+  })
+
   it('re-places its tiles when the map is resized', async () => {
     await build()
     await flush()
