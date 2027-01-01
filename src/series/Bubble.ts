@@ -334,7 +334,7 @@ function hasCoordinates(datum: BubbleDatum): boolean {
   return coordinatesOf(datum) !== null
 }
 
-/** Accepts `lon`/`lat`, or `lng`/`lat` for data that came from a Google-shaped world. */
+/** Accepts `lon`/`lat`, or `lng`/`lat`, the other spelling common in location data. */
 function coordinatesOf(datum: BubbleDatum): LonLat | null {
   if (!datum || typeof datum !== 'object') return null
   const lon =

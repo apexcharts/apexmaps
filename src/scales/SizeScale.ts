@@ -86,8 +86,7 @@ export class SizeScale {
    * Reference sizes for a nested-circle legend.
    *
    * Three circles at round values, drawn concentrically, is the only bubble legend
-   * that lets a reader actually decode areas. Datawrapper does this well and
-   * almost nobody else ships it at all.
+   * that lets a reader actually decode areas, and it is rarely shipped at all.
    */
   legendEntries(count = 3, format: (v: number) => string = defaultFormat): SizeLegendEntry[] {
     const [, hi] = this.domain
