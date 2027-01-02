@@ -59,6 +59,13 @@
  * the Dorling layout and stays, because renaming a licensed feature would
  * break the keys and the checks that already name it.
  *
+ * A feature that ships as an opt-in module counts only when its module is
+ * registered and draws it. A story's scenes are `story` (and their series and
+ * layouts count towards the other gates) only once the story module runs them:
+ * without it the map draws the page's own options, and a watermark for scenes
+ * nobody sees would be a charge for nothing. `chart.context: 'story'`, the 1.x
+ * alias from before the story engine, stays gated in the core as it shipped.
+ *
  * One member of the free tier is there deliberately rather than by omission.
  * Accessibility is never gated: a watermark
  * over a screen-reader affordance is indefensible, and in some markets it

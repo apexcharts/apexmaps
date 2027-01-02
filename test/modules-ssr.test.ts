@@ -26,4 +26,20 @@ describe('module entries without a DOM', () => {
     })
     expect(typeof document).toBe('undefined')
   })
+
+  it('builds map.story in the constructor with no DOM, and renders nothing', async () => {
+    resetModules()
+    const { default: ApexMaps } = await import('../src/ApexMaps')
+    const { story } = await import('../src/story')
+    ApexMaps.use(story)
+    const map = new ApexMaps({} as HTMLElement, {
+      geo: { map: { type: 'FeatureCollection', features: [] } as never },
+      story: { scenes: [{ id: 'a' }, { id: 'b' }], initial: 'b' },
+    })
+    expect(map.story).not.toBeNull()
+    expect(map.story!.index).toBe(1)
+    await expect(map.render()).resolves.toBe(map)
+    expect(typeof document).toBe('undefined')
+    resetModules()
+  })
 })

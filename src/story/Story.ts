@@ -30,7 +30,7 @@
  * @module story/Story
  */
 
-import { fillTemplate } from '../core/Locale'
+import { fillTemplate } from './util'
 import type {
   ApexMapsEventMap,
   ApexMapsEventName,
@@ -41,7 +41,6 @@ import type {
 } from '../types'
 import type { AnnotationFilter } from '../components/Annotations'
 import type { DrawnLayout, SceneLayout, SceneState, StoryResolution } from './resolve'
-import { sameLayout } from '../core/Layout'
 
 /** How much of a scene change animates. */
 export type StoryMotion = 'cut' | 'brisk' | 'full'
@@ -50,7 +49,7 @@ export type StoryMotion = 'cut' | 'brisk' | 'full'
 export interface StoryLive {
   /**
    * The layout the map is configured to draw, or null for real boundaries.
-   * May be an options object, so compare it with `sameLayout`.
+   * May be an options object, so compare it with `StoryHost.sameLayout`.
    */
   layout: DrawnLayout | null
   /** The layout word the story last set, or null if it left `geo.layout` to decide. */
@@ -120,6 +119,8 @@ export interface StoryHost {
   announce(message: string): void
   text(): { scene: string; sceneLabelled: string }
   emit<K extends ApexMapsEventName>(event: K, payload: ApexMapsEventMap[K]): void
+  /** Whether two `layout` values ask for the same picture (`core/Layout` `sameLayout`). */
+  sameLayout(a: unknown, b: unknown): boolean
   /** The map itself, as event payloads carry it. */
   readonly instance: unknown
 }
@@ -704,12 +705,12 @@ export class Story {
     let live = host.live()
     // Layouts by value: the options merge copies an object layout on every
     // update, so the one the config holds is never the scene's own object.
-    const layoutChanged = !sameLayout(live.layout, state.effectiveLayout)
+    const layoutChanged = !host.sameLayout(live.layout, state.effectiveLayout)
     const levelChanged = layoutChanged || !sameKeys(live.drillPath, state.drillPath)
     // Laid over the config before the level changes, so the level arrives
     // drawn in the scene's series rather than redrawn into them afterwards.
     if (levelChanged && live.seriesOverlay !== state.series) host.setSeries(state.series, false)
-    if (layoutChanged || !sameLayout(live.layoutMarker, state.layout)) {
+    if (layoutChanged || !host.sameLayout(live.layoutMarker, state.layout)) {
       await host.setLayout(state.layout, motion === 'full' ? 'full' : 'cut')
       if (!alive()) return stale
     }
@@ -757,7 +758,7 @@ export class Story {
     if (host.busy()) return false
     const live = host.live()
     return (
-      sameLayout(live.layout, state.effectiveLayout) &&
+      host.sameLayout(live.layout, state.effectiveLayout) &&
       sameKeys(live.drillPath, state.drillPath) &&
       sameKeys(live.selection, state.selection) &&
       live.seriesDrawn === state.series &&

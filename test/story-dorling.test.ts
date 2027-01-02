@@ -94,9 +94,11 @@ const internals = (map: ApexMaps) =>
     _dorling: { gap: number } | null
     _drawsDorling(): boolean
     _configPremium(): PremiumFeature[]
-    _storyResolution(): {
-      states: { id: string; effectiveLayout: unknown }[]
-      warnings: string[]
+    _storyRuntime: {
+      resolution(): {
+        states: { id: string; effectiveLayout: unknown }[]
+        warnings: string[]
+      }
     }
   }
 
@@ -119,7 +121,7 @@ afterEach(() => {
 describe('a story scene with a Dorling layout', () => {
   it('keeps every Dorling scene, by name and by options, with no warning', async () => {
     const map = await build()
-    const { states, warnings } = internals(map)._storyResolution()
+    const { states, warnings } = internals(map)._storyRuntime.resolution()
     expect(states.map((s) => s.id)).toEqual(scenes().map((s) => s.id))
     expect(states.map((s) => layoutKind(s.effectiveLayout))).toEqual([
       null,

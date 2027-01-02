@@ -10,7 +10,8 @@
  *
  * Each order must leave one slot entry per module, the module stylesheets in
  * the map's root right after the core sheet (in the light DOM and inside an
- * open shadow root), and no page error. Chromium, Firefox and WebKit.
+ * open shadow root), a running story with its controls styled by the story
+ * sheet in that root, and no page error. Chromium, Firefox and WebKit.
  *
  * Standalone, like `shadow-maps.spec.pw.mjs`. Uses the built files in dist/.
  *
@@ -60,6 +61,7 @@ const OPTIONS = {
       ],
     },
   ],
+  story: { scenes: [{ id: 'a' }, { id: 'b', selection: ['B'] }], transition: 'jump' },
 }
 
 const PAGE = `<!doctype html><html><head><meta charset="utf-8"></head><body style="margin:0">
@@ -105,6 +107,13 @@ function look(page) {
       elevation: Array.isArray(slot.elevation) ? slot.elevation.length : 0,
       contract: slot.story?.[0]?.contract,
       roots,
+      stories: window.maps.map((m) => m.story !== null),
+      // `position: absolute` comes from the story sheet alone, so a control
+      // that has it was styled by the sheet in its own root.
+      controls: window.maps.map((m) => {
+        const el = m.element.querySelector('.apexmaps-story')
+        return el ? getComputedStyle(el).position : null
+      }),
       notes: window.maps.flatMap((m) =>
         m.warnings.filter((w) => /is not registered|built for module contract/.test(w)),
       ),
@@ -150,8 +159,21 @@ for (const engine of ['chromium', 'firefox', 'webkit']) {
         }
         if (ids.length !== 3) problems.push(`${where}: ${ids.length} sheets (${ids})`)
       }
+      for (const [i, running] of seen.stories.entries()) {
+        const where = i ? 'shadow' : 'light'
+        if (!running) problems.push(`${where}: no story running`)
+        if (seen.controls[i] !== 'absolute') {
+          problems.push(`${where}: story controls not styled (${seen.controls[i]})`)
+        }
+      }
       if (early && early.roots.some((ids) => ids.length !== 1)) {
         problems.push(`late: module sheets before the modules loaded (${early.roots})`)
+      }
+      if (early && (early.stories.some(Boolean) || early.controls.some((c) => c !== null))) {
+        problems.push('late: a story ran before the story module loaded')
+      }
+      if (early && !early.notes.some((n) => n.includes("import { story } from 'apexmaps/story'"))) {
+        problems.push('late: no note about the missing story module')
       }
       if (seen.notes.length) problems.push(`notes: ${seen.notes.join(' | ')}`)
       if (errors.length) problems.push(`pageerror: ${errors.join(' | ')}`)

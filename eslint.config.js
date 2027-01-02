@@ -38,9 +38,8 @@ export default [
     // its own files, the shared contract and the generated release, and
     // reaches everything else through the host its map hands it. Type imports
     // are free (they are erased). The rollup `boundary` plugin enforces the
-    // same rule on the bundles. `src/story/**` joins this once the story code
-    // stops importing the core at runtime.
-    files: ['src/elevation/**/*.ts'],
+    // same rule on the bundles.
+    files: ['src/story/**/*.ts', 'src/elevation/**/*.ts'],
     rules: {
       '@typescript-eslint/no-restricted-imports': [
         'error',
@@ -71,8 +70,7 @@ export default [
   },
   {
     // The core reaches module code only through the runtime a module hands
-    // back (modules/hosts.ts), never by importing it. `**/story/*` joins this
-    // once the core stops importing the story files at runtime.
+    // back (modules/hosts.ts), never by importing it.
     files: ['src/**/*.ts'],
     ignores: ['src/story/**', 'src/elevation/**', 'src/story*.ts', 'src/elevation*.ts'],
     rules: {
@@ -81,7 +79,7 @@ export default [
         {
           patterns: [
             {
-              group: ['**/elevation/*'],
+              group: ['**/story/*', '**/elevation/*'],
               allowTypeImports: true,
               message: 'The core reaches module code only through its runtime (modules/hosts.ts).',
             },

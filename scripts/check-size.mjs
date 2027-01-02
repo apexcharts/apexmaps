@@ -34,8 +34,11 @@ const ADDON_BUDGET = 3 * 1024
  * plus 0.5 kB, rounded up to the next 0.5 kB.
  */
 
-/** Story module: measured 0.3 kB gzipped on 2027-01-02 (min.js; a stub that only registers). */
-const STORY_BUDGET = 1 * 1024
+/**
+ * Story module: measured 14.0 kB gzipped on 2027-01-02 (min.js; esm and cjs 13.9), with the
+ * story code moved out of the core, which measured 128.9 kB that day.
+ */
+const STORY_BUDGET = 14.5 * 1024
 
 /** Elevation module: measured 0.3 kB gzipped on 2027-01-02 (min.js; a stub that only registers). */
 const ELEVATION_BUDGET = 1 * 1024

@@ -178,20 +178,19 @@ import type {
   ZoomControlsOptions,
 } from './types'
 import { RELEASE } from './release.generated'
-import { Story } from './story/Story'
-import type { CameraPlan, StoryHost } from './story/Story'
-import { resolveStory } from './story/resolve'
-import type { SceneState, StoryResolution } from './story/resolve'
-import { ScrollDriver } from './story/ScrollDriver'
-import { Autoplay } from './story/Autoplay'
-import { DeepLink } from './story/DeepLink'
-import { StoryControls } from './components/StoryControls'
-import type { StoryControlsState } from './components/StoryControls'
-import type { SceneTrigger } from './types'
+import type { CameraPlan, Story, StoryHost } from './story/Story'
+import type { SceneState } from './story/resolve'
 import { installModule } from './modules/contract'
 import type { ApexMapsModule, ModuleName } from './modules/contract'
 import { findModule, isModule, moduleNote } from './modules/registry'
-import type { ElevationRuntime, StoryRuntime } from './modules/hosts'
+import type {
+  ElevationRuntime,
+  StoryEventSink,
+  StoryMapHost,
+  StoryModule,
+  StoryRuntime,
+} from './modules/hosts'
+import { storyKit } from './modules/kit'
 
 /** The opt-in modules a map looks for, in the order it attaches them. */
 const MODULE_NAMES: readonly ModuleName[] = ['story', 'elevation']
@@ -242,33 +241,8 @@ const DEFAULT_LIFT = 6
  */
 const DEFAULT_LEGEND_WIDTH = 180
 
-/** What the story resolver is told about a map with no story, which it never reads. */
-const NO_STORY_BASE = {
-  layout: null,
-  annotationIds: new Set<string>(),
-  generatedIds: new Set<string>(),
-  drilldown: false,
-  layoutAvailable: () => false,
-}
-
 /** The longest a story's entrance waits for its opening scene to land, in ms. */
 const STORY_ENTRANCE_HOLD = 1500
-
-/**
- * What drives a story besides `map.story`, built from its resolved options.
- * `key` is those options as JSON, so the set is only rebuilt when they change.
- */
-interface StoryDriverSet {
-  key: string
-  /** The resolution the steps were last bound against. */
-  resolution: StoryResolution
-  scroll: ScrollDriver | null
-  autoplay: Autoplay | null
-  deepLink: DeepLink | null
-  controls: StoryControls | null
-  /** What the drivers found wrong on the page, kept across the resets of `warnings`. */
-  warnings: string[]
-}
 
 /** A CSS length relative to the window: `vw`, `vh`, `vi`, `vb`, `vmin`, `vmax`, and `svh` and the like. */
 const VIEWPORT_UNIT = /[\dsld]v(?:w|h|i|b|min|max)\b/i
@@ -747,18 +721,6 @@ class ApexMaps extends BaseChart {
    * and what `toSpec` serialises.
    */
   private _baseConfig: ResolvedOptions
-  /**
-   * The story controller, or null when the options configure no scenes. Built
-   * with the map, so a `goTo` before the first render picks the scene that
-   * render opens on.
-   */
-  story: Story | null = null
-  /** The last resolution of the `story` option, and what it was resolved from. */
-  private _storyCache: { key: string; resolution: StoryResolution } | null = null
-  /** The story's scroll driver, playback rules, deep link and controls. */
-  private _storyDrivers: StoryDriverSet | null = null
-  /** Whether the URL has been read for the opening scene: once per map, at its first render. */
-  private _deepLinkRead = false
   /** Whether the gestures were last attached for a scroll story, which turns some off. */
   private _gesturesForScroll = false
   /** What the map says about the scene on screen, ahead of its own description. */
@@ -825,14 +787,23 @@ class ApexMaps extends BaseChart {
     this._onSurfaceClick = this._handleSurfaceClick.bind(this)
     this._onTouchPointer = this._handleTouchPointer.bind(this)
 
+    // Built with the map, so a `goTo` before the first render picks the scene
+    // that render opens on.
     this._syncModules()
-    const stories = this._storyResolution()
-    if (stories.states.length) this.story = new Story(this._storyHost(), stories)
+    this._storyRuntime?.create()
 
     // No `group` is recorded here on purpose: link groups are read from each
     // peer's live config at broadcast time, so one set through `updateOptions`
     // works, and a snapshot taken now would only ever be stale.
     GLOBAL.instances.push({ id: this.getInstanceId(), instance: this })
+  }
+
+  /**
+   * The story controller, or null when the options configure no scenes or the
+   * story module (`apexmaps/story`) is not registered.
+   */
+  get story(): Story | null {
+    return this._storyRuntime?.story ?? null
   }
 
   // --- lifecycle ------------------------------------------------------------
@@ -918,7 +889,7 @@ class ApexMaps extends BaseChart {
     this._buildSeries()
     this._draw()
     this._fitDrawnLegend()
-    this._configureStory()
+    this._storyRuntime?.configure()
     this._entrance()
     this._attachInteraction()
     this._observeResize()
@@ -936,8 +907,7 @@ class ApexMaps extends BaseChart {
     // fully built. It lands as a cut, before the first paint unless it has a
     // level to load. The drivers attach first, because the page can choose the
     // opening scene: a deep link, or where a scroll story's page already is.
-    const open = this._attachStoryDrivers()
-    this.story?.start(open ?? undefined)
+    this._storyRuntime?.start()
     return this
   }
 
@@ -3431,7 +3401,7 @@ class ApexMaps extends BaseChart {
 
   /** Whether the page's scroll drives the story. */
   private _scrollStory(): boolean {
-    return this._storyResolution().drivers.scroll !== null
+    return this._storyRuntime?.scrolls() ?? false
   }
 
   private _attachInteraction(): void {
@@ -4031,7 +4001,7 @@ class ApexMaps extends BaseChart {
   }
 
   private _handleKeyDown(event: KeyboardEvent): void {
-    if (this._handleStoryKey(event)) return
+    if (this._storyRuntime?.key(event)) return
     if (this._handleZoomKey(event)) return
     if (event.key !== 'Escape') return
 
@@ -4050,42 +4020,6 @@ class ApexMaps extends BaseChart {
     event.stopPropagation()
     event.preventDefault()
     void this.drillUp()
-  }
-
-  /**
-   * PageDown and PageUp step a story on, and back.
-   *
-   * Only in a story the reader steps through: in a scroll story the page owns
-   * those keys, and taking them would stop the reader scrolling the narrative.
-   * Only with focus on the map surface or the story's controls, the same test
-   * the zoom keys use, so a PageDown in a host's own input inside the
-   * container scrolls that input. There is no key on the document: two maps on
-   * one page must never both answer it. At an end of a story that does not
-   * loop there is nowhere to go, and the key is left to the page.
-   *
-   * @returns Whether the key was consumed.
-   */
-  private _handleStoryKey(event: KeyboardEvent): boolean {
-    const story = this.story
-    if (!story || this._scrollStory()) return false
-    if (event.key !== 'PageDown' && event.key !== 'PageUp') return false
-    if (event.metaKey || event.ctrlKey || event.altKey || event.shiftKey) return false
-    const target = event.target as Element | null
-    const onSurface =
-      target === this.renderer?.root ||
-      target === this.plot ||
-      (target instanceof Element && target.closest('.apexmaps-story') !== null)
-    if (!onSurface) return false
-    const step = event.key === 'PageDown' ? 1 : -1
-    let index = story.index + step
-    if (index < 0 || index >= story.count) {
-      if (!story.loop) return false
-      index = (index + story.count) % story.count
-    }
-    event.preventDefault()
-    event.stopPropagation()
-    void story.request(index, 'keyboard')
-    return true
   }
 
   /**
@@ -5570,12 +5504,10 @@ class ApexMaps extends BaseChart {
 
   private _relayout(): void {
     if (!this.rendered) return
-    // Asked before the plot changes: a scene framing a feature, left where it
-    // landed, is framed again for the new size rather than kept at a scale
-    // chosen for the old one.
-    const refit = this.story?.holdsFit() ?? false
-    // A `responsive` rule can swap the scenes for a shorter list at this width.
-    const stories = this._storyCache?.resolution
+    // Asked before the plot changes: whether a scene framing a feature is to be
+    // framed again for the new size, and which scenes were in force (a
+    // `responsive` rule can swap them for a shorter list at this width).
+    const mark = this._storyRuntime?.mark()
     // A morph in flight writes each frame into the paths it started on, and
     // lands them on the strings it was heading for, which were drawn at the old
     // size. Left running through a resize it redrew every region it moved at
@@ -5629,8 +5561,7 @@ class ApexMaps extends BaseChart {
       this.warnings.length = warnings
     }
     this.renderer?.applyCamera()
-    if (this._storyResolution() !== stories) this._syncStory(stories, false)
-    else if (refit) this.story?.refit()
+    if (mark) this._storyRuntime?.resized(mark)
     this.emit('resized', {
       width: this.viewport.width,
       height: this.viewport.height,
@@ -5820,264 +5751,67 @@ class ApexMaps extends BaseChart {
     this._syncModules()
     const previous = this.config
     // Read before anything changes: whether the reader was still on the scene
-    // as it landed, and which resolution of the story was in force.
-    const onScene = this.story?.settled ?? false
-    const stories = this._storyCache?.resolution
+    // as it landed, and which resolution of the story was in force. A story
+    // module attached by the call above has resolved nothing yet, so the
+    // story opens below as one added through the options does.
+    const mark = this._storyRuntime?.mark()
     this.userOptions = mergeOptions(this.userOptions, options ?? {})
     this.config = this._resolveConfig()
     const rendering = this._deferToRender(previous)
     if (rendering) return rendering
     const mapChanged = this._mapChanged(previous)
     const landed = await this._applyConfigChange(previous, { redrawGeometry })
-    if (landed && !this._destroyed) this._syncStory(stories, onScene || mapChanged)
+    if (landed && !this._destroyed && mark) {
+      this._storyRuntime?.sync(mark, mark.onScene || mapChanged)
+    }
     return this
   }
 
   /**
-   * Bring the story in line with options that have just landed.
-   *
-   * The scene state lives in the overlay and the annotation filter, so it
-   * survives the update by itself. The scene is put back, as a cut, only when
-   * something could have moved the map off it: the story itself changed, the
-   * map changed (which resets the drill and the camera), a change was on its
-   * way, or the reader was still on the scene as it landed. A reader who had
-   * panned away keeps their view: the story never snaps back on its own.
+   * The map as the story module sees it (see `StoryMapHost`). Closures over
+   * the map, so the module reaches nothing it is not handed.
    */
-  private _syncStory(before: StoryResolution | undefined, reassert: boolean): void {
-    const resolution = this._storyResolution()
-    if (!resolution.states.length) {
-      if (this.story) void this._removeStory()
-      return
-    }
-    const story = this.story
-    if (!story) {
-      // A story added through the options opens as one added at render does.
-      this._configureStory()
-      const open = this._attachStoryDrivers()
-      this.story?.start(open ?? undefined)
-      return
-    }
-    if (resolution !== before) story.configure(resolution)
-    if (resolution !== before || reassert || story.changing) story.reassert()
-    // New drivers, or the same ones retitled for a new locale. A scroll driver
-    // that has just arrived reads the scene the page is on, which wins.
-    const open = this._attachStoryDrivers()
-    if (open && this._storyDrivers?.scroll && open.index !== story.index) {
-      void story.request(open.index, 'scroll')
-    }
-  }
-
-  /**
-   * Build the story's drivers from its resolved options: the scroll driver,
-   * the playback rules, the deep link and the controls. Rebuilt only when
-   * those options change; otherwise the controls are retitled and resynced.
-   *
-   * Attached only in the render tail, after the gestures, so a map destroyed
-   * while its geometry loads never creates an observer.
-   *
-   * @returns The opening scene the page chose (a deep link, or where a scroll
-   *   story's page already is), or null to open where the story says.
-   */
-  private _attachStoryDrivers(): { index: number; trigger: SceneTrigger; force: boolean } | null {
-    const story = this.story
-    if (!story || !this.plot || this._destroyed) {
-      this._detachStoryDrivers()
-      return null
-    }
-    const resolution = this._storyResolution()
-    const { drivers } = resolution
-    const key = JSON.stringify(drivers)
-    const current = this._storyDrivers
-    if (current?.key === key) {
-      // The scenes may have changed under the same drivers: the steps are
-      // bound to scenes again, and the controls redrawn for them.
-      if (current.resolution !== resolution) current.scroll?.refresh()
-      current.resolution = resolution
-      this._renderStoryControls()
-      return null
-    }
-    const hadAutoplay = !!current?.autoplay
-    this._detachStoryDrivers()
-    const set: StoryDriverSet = {
-      key,
-      resolution,
-      scroll: null,
-      autoplay: null,
-      deepLink: null,
-      controls: null,
-      warnings: [],
-    }
-    this._storyDrivers = set
-    const warn = (message: string) => {
-      if (set.warnings.includes(message) || this._storyDrivers !== set) return
-      set.warnings.push(message)
-      this.warnings.push(message)
-      this._reportDiagnostics()
-    }
-    let open: { index: number; trigger: SceneTrigger; force: boolean } | null = null
-
-    let linked = -1
-    if (drivers.deepLink) {
-      const param = drivers.deepLink
-      set.deepLink = new DeepLink(param)
-      const rival = GLOBAL.instances.some(
-        ({ instance }) =>
-          instance !== this &&
-          !instance._destroyed &&
-          instance._storyDrivers?.deepLink?.param === param,
-      )
-      if (rival) {
-        warn(
-          `story.deepLink "${param}" is also the parameter of another map on this page, so the two write over each other's scene. Give each its own name.`,
-        )
-      }
-      // Once per map, at its first render: after that the URL follows the
-      // story, and reading it again would only read back what was written.
-      const id = this._deepLinkRead ? null : set.deepLink.read()
-      this._deepLinkRead = true
-      if (id !== null) {
-        linked = story.ids.indexOf(id)
-        if (linked < 0) {
-          warn(
-            `the link asks for story scene "${id}", which this story does not have, so it opens where it would have anyway.`,
-          )
-        }
-      }
-    }
-
-    if (drivers.scroll) {
-      const scroll = new ScrollDriver(
-        {
-          element: this.element,
-          ids: () => story.ids,
-          initial: () => story.initial,
-          request: (index) => void story.request(index, 'scroll'),
-          warn,
-          reducedMotion: () => prefersReducedMotion(),
-        },
-        drivers.scroll,
-      )
-      set.scroll = scroll
-      const shown = scroll.attach()
-      // In a scroll story the page's position is the truth. A deep link moves
-      // it only from the very top: a page that opens scrolled is a reload that
-      // put the reader back where they were, and that is where they are.
-      if (linked >= 0 && scroll.atStart() && scroll.jump(linked)) {
-        open = { index: linked, trigger: 'deepLink', force: true }
-      } else open = { index: shown, trigger: 'start', force: true }
-      story.drive(scroll)
-      scroll.setCurrent(open.index)
-    } else if (linked >= 0) {
-      open = { index: linked, trigger: 'deepLink', force: false }
-    }
-
-    if (drivers.controls.show) {
-      set.controls = new StoryControls({
-        container: this.plot,
-        options: drivers.controls,
-        labels: this._text.story,
-        onGo: (index) => void story.request(index, 'controls'),
-        onPlay: (play) => story.setPlaying(play, 'controls'),
-      })
-    }
-
-    if (drivers.autoplay) {
-      set.autoplay = new Autoplay({
-        element: this.element,
-        hold: (name, on, reason) => story.hold(name, on, reason),
-        stop: (reason) => story.setPlaying(false, reason),
-      })
-      set.autoplay.attach()
-      // Once the opening scene has landed, so its dwell is reading time. Not on
-      // its own under reduced motion: content that moves by itself is motion,
-      // and the play button is there for a reader who wants it.
-      void story.opening.then(() => {
-        if (this.story !== story || this._storyDrivers !== set || this._destroyed) return
-        if (!prefersReducedMotion()) story.setPlaying(true, 'start')
-      })
-    } else if (hadAutoplay) {
-      story.setPlaying(false, 'api')
-      story.clearHolds()
-    }
-
-    this._renderStoryControls()
-    return open
-  }
-
-  /** Take the story's drivers down: every listener, observer and timer goes. */
-  private _detachStoryDrivers(): void {
-    const set = this._storyDrivers
-    if (!set) return
-    this._storyDrivers = null
-    set.scroll?.destroy()
-    set.autoplay?.destroy()
-    set.deepLink?.destroy()
-    set.controls?.destroy()
-    this.story?.drive(null)
-  }
-
-  /** Draw the controls for the target scene, in the locale's words. */
-  private _renderStoryControls(): void {
-    const controls = this._storyDrivers?.controls
-    const story = this.story
-    if (!controls || !story) return
-    controls.labels = this._text.story
-    controls.render(this._storyControlsState(story))
-  }
-
-  private _storyControlsState(story: Story): StoryControlsState {
+  private _storyMapHost(): StoryMapHost {
     return {
-      index: story.index,
-      count: story.count,
-      names: Array.from({ length: story.count }, (_, i) => story.sceneName(i)),
-      loop: story.loop,
-      playing: story.wantsToPlay,
+      engine: (onEvent) => this._storyEngineHost(onEvent),
+      element: this.element,
+      plot: () => this.plot,
+      surface: () => this.renderer?.root ?? null,
+      destroyed: () => this._destroyed,
+      rendered: () => this.rendered,
+      baseConfig: () => this._baseConfig,
+      topMap: () =>
+        this._drillStack.length ? this._drillStack[0].mapSource : this.userOptions.geo?.map,
+      layoutAvailable: (map, layout) => this._layoutExists(map, layout),
+      text: () => this._text.story,
+      report: (message) => {
+        this.warnings.push(message)
+        this._reportDiagnostics()
+      },
+      reducedMotion: () => prefersReducedMotion(),
+      deepLinkTaken: (param) =>
+        GLOBAL.instances.some(
+          ({ instance }) =>
+            instance !== this &&
+            !instance._destroyed &&
+            instance._storyRuntime?.deepLinkParam() === param,
+        ),
+      claimOverlay: () => {
+        this._sceneOverlay ??= {}
+      },
+      clearScenes: () => this._clearScenes(),
+      kit: storyKit,
     }
-  }
-
-  /**
-   * Keep the drivers in step with the story, before the page hears of it: the
-   * controls and the current step follow the target, and the URL follows the
-   * scene once it has landed.
-   */
-  private _onStoryEvent<K extends ApexMapsEventName>(event: K, payload: ApexMapsEventMap[K]): void {
-    const set = this._storyDrivers
-    const story = this.story
-    if (!set || !story) return
-    if (event === 'sceneChange' || event === 'autoplayChange') {
-      set.controls?.sync(this._storyControlsState(story))
-      if (event === 'sceneChange') set.scroll?.setCurrent(story.index)
-    } else if (event === 'sceneChangeEnd' && set.deepLink) {
-      const { index, id } = payload as ApexMapsEventMap['sceneChangeEnd']
-      set.deepLink.write(index === story.initial ? null : id)
-    }
-  }
-
-  /** Build, reconfigure or drop the story controller to match the options. */
-  private _configureStory(): void {
-    const resolution = this._storyResolution()
-    if (!resolution.states.length) {
-      if (this.story) void this._removeStory()
-      return
-    }
-    if (this.story) this.story.configure(resolution)
-    else this.story = new Story(this._storyHost(), resolution)
-    // Installed even when empty: it is how `toSpec` tells that the level on
-    // screen is a scene's doing.
-    this._sceneOverlay ??= {}
   }
 
   /**
    * Take a removed story's state off the map: its series, layout, annotation
    * filter and scene text go, and the map draws its options again. The camera,
    * the drill and the selection stay where they are, since they are live state
-   * the page may want to keep.
+   * the page may want to keep. The story module has taken its drivers and
+   * controller down already.
    */
-  private async _removeStory(): Promise<void> {
-    this._detachStoryDrivers()
-    const story = this.story
-    this.story = null
-    story?.destroy()
+  private async _clearScenes(): Promise<void> {
     this._sceneText = null
     this._setAnnotationFilter(null, { animate: false })
     if (this._sceneOverlay?.series) this._setSceneSeries(null)
@@ -6087,55 +5821,6 @@ class ApexMaps extends BaseChart {
     if (this.story || this._destroyed) return
     this._sceneOverlay = null
     this.config = this._resolveConfig()
-  }
-
-  /**
-   * The `story` option resolved into one complete state per scene, memoised on
-   * everything that goes into it. A JSON comparison, as for `interaction`:
-   * the framework bindings hand over a fresh options tree on every render, so
-   * identity would resolve the story afresh each time.
-   */
-  private _storyResolution(): StoryResolution {
-    const base = this._baseConfig
-    const story = base.story
-    if (!hasScenes(story) && (story == null || Object.keys(story).length <= 1)) {
-      if (this._storyCache?.key !== '') {
-        this._storyCache = { key: '', resolution: resolveStory(null, NO_STORY_BASE) }
-      }
-      return this._storyCache.resolution
-    }
-    // The map the page named, not the level a drill has rewritten `geo.map` to.
-    const top = this._drillStack.length ? this._drillStack[0].mapSource : this.userOptions.geo?.map
-    const annotationIds = new Set<string>()
-    const generatedIds = new Set<string>()
-    const collect = (list: readonly { id?: string }[] | undefined, prefix: string) =>
-      (list ?? []).forEach((a, i) =>
-        a?.id ? annotationIds.add(a.id) : generatedIds.add(`${prefix}-${i}`),
-      )
-    collect(base.annotations?.points, 'point')
-    collect(base.annotations?.features, 'feature')
-    collect(base.annotations?.areas, 'area')
-    const drilldown = (base.series ?? []).some((s) => 'drilldown' in s && !!s.drilldown)
-    const layout = base.geo?.layout ?? null
-    const topId = typeof top === 'string' ? top : null
-
-    let key: string
-    try {
-      key = JSON.stringify([story, layout, [...annotationIds], [...generatedIds], drilldown, topId])
-    } catch {
-      // Unserialisable (a cycle): resolved afresh every time rather than never.
-      key = `#${Math.random()}`
-    }
-    if (this._storyCache?.key === key) return this._storyCache.resolution
-    const resolution = resolveStory(story, {
-      layout,
-      annotationIds,
-      generatedIds,
-      drilldown,
-      layoutAvailable: (name) => topId !== null && this._layoutExists(topId, name),
-    })
-    this._storyCache = { key, resolution }
-    return resolution
   }
 
   /**
@@ -6198,8 +5883,11 @@ class ApexMaps extends BaseChart {
   /**
    * The map as `map.story` sees it. An object of closures rather than the
    * map itself, so the engine reaches nothing it is not handed.
+   *
+   * @param onEvent The story module's driver sync, run before the page hears
+   *   the event.
    */
-  private _storyHost(): StoryHost {
+  private _storyEngineHost(onEvent: StoryEventSink): StoryHost {
     const near = (a: number, b: number) => Math.abs(a - b) < 1e-6
     const sameTurn = (a: readonly number[], b: readonly number[]) =>
       a.every((angle, i) => near(((((angle - b[i]) % 360) + 540) % 360) - 180, 0))
@@ -6325,9 +6013,10 @@ class ApexMaps extends BaseChart {
       announce: (message) => this.a11y?.announce(message),
       text: () => this._text.story,
       emit: (event, payload) => {
-        this._onStoryEvent(event, payload)
+        onEvent(event, payload)
         this.emit(event, payload)
       },
+      sameLayout,
     }
   }
 
@@ -6646,7 +6335,7 @@ class ApexMaps extends BaseChart {
         this.zoomControls.render(this._zoomControlsState())
       }
       if (this.drillPath.length) this._renderBreadcrumb()
-      this._renderStoryControls()
+      this._storyRuntime?.relabel()
     }
     // Outside the branch above: a projection change can turn a drag into a globe
     // spin with `interaction` untouched, and the surface has to claim that drag.
@@ -7591,8 +7280,7 @@ class ApexMaps extends BaseChart {
     }
     // The story's own checks ride along here, because this runs on every
     // render and options change, right before the diagnostics are reported.
-    this.warnings.push(...this._storyResolution().warnings)
-    this.warnings.push(...(this._storyDrivers?.warnings ?? []))
+    this.warnings.push(...(this._storyRuntime?.warnings() ?? []))
     if (this._scrollStory() && o.interaction?.zoom?.wheel === true) {
       this.warnings.push(
         'interaction.zoom.wheel is on in a scroll story, so the wheel over the pinned map zooms it instead of scrolling the story on.',
@@ -7608,6 +7296,15 @@ class ApexMaps extends BaseChart {
   private _warnModules(): void {
     for (const module of this._moduleMismatch.values()) {
       this.warnings.push(moduleNote({ kind: 'mismatch', module, core: VERSION }))
+    }
+    // Scenes with no story module: the map draws the page's own options. A
+    // mismatched copy says so itself, above.
+    if (
+      !this._storyRuntime &&
+      !this._moduleMismatch.has('story') &&
+      hasScenes(this._baseConfig.story)
+    ) {
+      this.warnings.push(moduleNote({ kind: 'scenes' }))
     }
   }
 
@@ -7629,6 +7326,9 @@ class ApexMaps extends BaseChart {
       }
       this._moduleMismatch.delete(name)
       this._attached.set(name, found.module)
+      if (name === 'story') {
+        this._storyRuntime = (found.module as StoryModule).attach(this._storyMapHost())
+      }
       attached = true
       // Mounted already: the sheet goes in now, else `_mountShell` adds it.
       if (this._releaseCss) this._injectModuleCss(name, found.module)
@@ -7718,9 +7418,14 @@ class ApexMaps extends BaseChart {
     // grid layout in any scene is used by the story, so the verdict is the same
     // on every scene and never changes as the reader moves through it.
     const config = this._baseConfig
-    const scenes: { series?: unknown; layout?: unknown }[] = hasScenes(config.story)
-      ? ((config.story?.scenes ?? []) as unknown as { series?: unknown; layout?: unknown }[])
-      : []
+    // Only a story that runs: without the story module (or with none of its
+    // scenes resolving) the map draws the page's own options, and nothing a
+    // scene would have drawn is counted.
+    const story = this._storyRuntime?.active() ? this._storyRuntime : null
+    const scenes: { series?: unknown; layout?: unknown }[] =
+      story && hasScenes(config.story)
+        ? ((config.story?.scenes ?? []) as unknown as { series?: unknown; layout?: unknown }[])
+        : []
     const used: PremiumFeature[] = []
     const use = (feature: PremiumFeature) => used.push(feature)
 
@@ -7776,10 +7481,7 @@ class ApexMaps extends BaseChart {
       // options object. A layout kind priced otherwise has to be told apart
       // here.
       const top = this._drillStack[0]?.mapMeta ?? meta
-      const layouts = this._storyResolution().states.some(
-        (s) => layoutKind(s.effectiveLayout) !== null,
-      )
-      if (layouts || top?.layout) use('gridLayout')
+      if (story?.sceneLayouts() || top?.layout) use('gridLayout')
     }
 
     // A scene's series are as the page wrote them, so the type may be left to
@@ -8264,7 +7966,7 @@ class ApexMaps extends BaseChart {
         this.element.classList.remove('apexmaps--enter')
       }, speed + 80)
     }
-    const opening = this.story?.opening
+    const opening = this._storyRuntime?.opening() ?? null
     if (!opening) {
       play()
       return
@@ -8440,9 +8142,7 @@ class ApexMaps extends BaseChart {
     // First, so no scene continuation wakes to touch what is torn down below,
     // and every promise a caller holds resolves false. The drivers go with it:
     // every observer, listener and timer they hold. The URL stays as it is.
-    this._detachStoryDrivers()
-    this.story?.destroy()
-    this.story = null
+    this._storyRuntime?.destroy()
     this._stopColumns()
     this.camera?.stop()
     // Before `detach`, which stops it too: a glide holds a frame callback that

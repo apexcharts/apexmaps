@@ -18,12 +18,16 @@
  * disabled, so a reader who pressed Next into the last scene would lose their
  * place; an `aria-disabled` one keeps focus and simply does nothing.
  *
- * @module components/StoryControls
+ * Part of `apexmaps/story`: the DOM helpers come from the core through the
+ * host (`dom`), so this bundle carries no copy of them.
+ *
+ * @module story/StoryControls
  */
 
-import { html, svg, remove } from '../utils/dom'
-import { DEFAULT_LOCALE, fillTemplate, type ResolvedLocale } from '../core/Locale'
-import type { StoryControlsDriver } from '../story/resolve'
+import type { ResolvedLocale } from '../core/Locale'
+import type { StoryKit } from '../modules/hosts'
+import type { StoryControlsDriver } from './resolve'
+import { fillTemplate } from './util'
 
 /** What the controls show. */
 export interface StoryControlsState {
@@ -46,6 +50,7 @@ export class StoryControls {
 
   private readonly _onGo: (index: number) => void
   private readonly _onPlay: (play: boolean) => void
+  private readonly _dom: StoryKit
   private _root: HTMLElement | null = null
   private _play: HTMLButtonElement | null = null
   private _prev: HTMLButtonElement | null = null
@@ -59,13 +64,16 @@ export class StoryControls {
   constructor({
     container,
     options,
-    labels = DEFAULT_LOCALE.story,
+    labels,
+    dom,
     onGo,
     onPlay,
   }: {
     container: HTMLElement
     options: StoryControlsDriver
-    labels?: ResolvedLocale['story']
+    labels: ResolvedLocale['story']
+    /** The core's DOM helpers, from the host's kit. */
+    dom: StoryKit
     /** Go to scene `index`. */
     onGo: (index: number) => void
     /** Start playback (true) or pause it (false). */
@@ -74,6 +82,7 @@ export class StoryControls {
     this.container = container
     this.options = options
     this.labels = labels
+    this._dom = dom
     this._onGo = onGo
     this._onPlay = onPlay
   }
@@ -125,7 +134,7 @@ export class StoryControls {
     setDisabled(this._prev, !loop && index <= 0)
     setDisabled(this._next, !loop && index >= count - 1)
     if (this._play) {
-      this._play.replaceChildren(playing ? pauseIcon() : playIcon())
+      this._play.replaceChildren(playing ? pauseIcon(this._dom.svg) : playIcon(this._dom.svg))
       label(this._play, playing ? this.labels.pause : this.labels.play)
     }
     this._dots.forEach((dot, i) => {
@@ -145,7 +154,7 @@ export class StoryControls {
   }
 
   destroy(): void {
-    remove(this._root)
+    this._dom.remove(this._root)
     this._root = null
     this._play = this._prev = this._next = null
     this._indicator = null
@@ -159,6 +168,7 @@ export class StoryControls {
   }
 
   private _build(state: StoryControlsState, shape: string): void {
+    const { html, svg } = this._dom
     const root = html('div', { class: 'apexmaps-story', role: 'group' })
     // Furniture, not geography: whatever the pointer does here, the map beneath
     // must not also read it as a gesture.
@@ -168,12 +178,12 @@ export class StoryControls {
     root.addEventListener('keydown', (event) => this._handleKey(event))
 
     if (this.options.play) {
-      this._play = this._button('apexmaps-story-play', playIcon(), () => {
+      this._play = this._button('apexmaps-story-play', playIcon(svg), () => {
         this._onPlay(!this._state?.playing)
       })
       root.appendChild(this._play)
     }
-    this._prev = this._button('apexmaps-story-prev', chevron(-1), () => this._step(-1))
+    this._prev = this._button('apexmaps-story-prev', chevron(svg, -1), () => this._step(-1))
     root.appendChild(this._prev)
 
     const kind = this._indicatorKind(state)
@@ -195,7 +205,7 @@ export class StoryControls {
       root.appendChild(this._indicator)
     }
 
-    this._next = this._button('apexmaps-story-next', chevron(1), () => this._step(1))
+    this._next = this._button('apexmaps-story-next', chevron(svg, 1), () => this._step(1))
     root.appendChild(this._next)
     this.container.appendChild(root)
     this._root = root
@@ -203,7 +213,10 @@ export class StoryControls {
   }
 
   private _button(className: string, icon: SVGElement, onClick: () => void): HTMLButtonElement {
-    const button = html('button', { type: 'button', class: `apexmaps-story-button ${className}` })
+    const button = this._dom.html('button', {
+      type: 'button',
+      class: `apexmaps-story-button ${className}`,
+    })
     button.appendChild(icon)
     button.addEventListener('click', onClick)
     return button
@@ -259,8 +272,10 @@ function setDisabled(button: HTMLButtonElement | null, disabled: boolean): void 
   else button.removeAttribute('aria-disabled')
 }
 
+type Svg = StoryKit['svg']
+
 /** Drawn rather than typed, like the zoom icons, so the host's font cannot reshape them. */
-function icon(children: (Element | null)[], filled = false): SVGElement {
+function icon(svg: Svg, children: (Element | null)[], filled = false): SVGElement {
   return svg(
     'svg',
     {
@@ -279,18 +294,19 @@ function icon(children: (Element | null)[], filled = false): SVGElement {
   )
 }
 
-function chevron(direction: 1 | -1): SVGElement {
-  return icon([
+function chevron(svg: Svg, direction: 1 | -1): SVGElement {
+  return icon(svg, [
     svg('path', { d: direction > 0 ? 'M6 3.5L10.5 8L6 12.5' : 'M10 3.5L5.5 8L10 12.5' }),
   ])
 }
 
-function playIcon(): SVGElement {
-  return icon([svg('path', { d: 'M5 3.2v9.6L12.6 8z' })], true)
+function playIcon(svg: Svg): SVGElement {
+  return icon(svg, [svg('path', { d: 'M5 3.2v9.6L12.6 8z' })], true)
 }
 
-function pauseIcon(): SVGElement {
+function pauseIcon(svg: Svg): SVGElement {
   return icon(
+    svg,
     [
       svg('rect', { x: 4, y: 3.5, width: 2.6, height: 9, rx: 0.6 }),
       svg('rect', { x: 9.4, y: 3.5, width: 2.6, height: 9, rx: 0.6 }),

@@ -45,7 +45,7 @@ classification, legend, label or tooltip configuration: the defaults are meant t
 | Fills | Flat colour, or eight pattern tiles with automatic ink contrast and patterned legend swatches&nbsp;†, or an image per region clipped to its outline&nbsp;† |
 | Interaction | Anchored wheel zoom, inertial pan, pinch, double-click zoom, on-screen zoom controls, versor globe dragging on `orthographic`, hover states, click and box selection with dimming, cross-map linked selection&nbsp;†, legend class muting, drilldown with automatic parent detection and a breadcrumb&nbsp;† |
 | Camera | `flyTo` (Van Wijk zoom-and-pan path), `easeTo`, `jumpTo`, `fitBounds`, `frameFeature`, `resetView`, interruptible and retargeting, each resolving whether it landed; `setView` for an absolute view (features, a box, the data or the world, a place at a zoom, or an exact rotation) that lands the same from anywhere; on azimuthal projections a move to a place turns the sphere (quaternion slerp) instead of panning |
-| Story | `story`&nbsp;†: a list of scenes, each a whole map state (view, drill trail, layout, series, selection, which annotations show), stepped by the page's scroll, by controls on the map, by PageUp and PageDown, by autoplay or through `map.story`. Latest wins: a fling past five steps or a reversal mid drill lands exactly on the scene last asked for, and reduced motion lands the same scene as a cut. A deep link keeps the scene in the URL. The scene schema is provisional in 1.x |
+| Story | `story`&nbsp;†: a list of scenes, each a whole map state (view, drill trail, layout, series, selection, which annotations show), stepped by the page's scroll, by controls on the map, by PageUp and PageDown, by autoplay or through `map.story`. Latest wins: a fling past five steps or a reversal mid drill lands exactly on the scene last asked for, and reduced motion lands the same scene as a cut. A deep link keeps the scene in the URL. The scene schema is provisional in 1.x. Ships as the opt-in [`apexmaps/story`](#opt-in-modules) module |
 | Components | Classed, gradient and nested-circle legends with a hover marker that tracks the pointer along the bar, HTML tooltips with edge flipping, collision-avoiding labels that take light or dark text from the region under them (or from the halo you set), editorial annotations&nbsp;† |
 | Accessibility | ARIA roles, auto-generated description, roving-tabindex keyboard navigation, live-region announcements that name and format each area the way the default tooltip does, through `tooltip.valueFormatter` (or as `a11y.announcementFormatter` writes them), optional data table, `prefers-reduced-motion`, and every string the map writes itself (zoom buttons, story controls, breadcrumb, table headings, announcements) translatable through `locale` |
 | Platform | TypeScript source with a discriminated `Series` union, ESM / UMD / IIFE builds, emitted declarations, SSR-safe import, 82 kB gzipped core |
@@ -57,6 +57,49 @@ classification, legend, label or tooltip configuration: the defaults are meant t
 **Where the detail lives.** Every option carries its reasoning in its own JSDoc, so it shows on hover
 in an editor. [`examples/`](examples) is one runnable demo per feature, and each page carries the
 longer notes on why the feature behaves the way it does rather than the obvious way.
+
+## Opt-in modules
+
+Story scenes ship as a separate entry point, so a page that draws no story does not download them.
+Register the module once, at start-up, before the maps that use it:
+
+| Module | Adds | ESM and CJS | Script tag |
+|---|---|---|---|
+| `apexmaps/story` | Story scenes (`story`) and `map.story` | `import { story } from 'apexmaps/story'` | `dist/apexmaps.story.min.js` |
+
+```js
+import ApexMaps from 'apexmaps'
+import { story } from 'apexmaps/story' // or: const { story } = require('apexmaps/story')
+
+ApexMaps.use(story)
+```
+
+```html
+<!-- Either order: the script build registers itself whenever it runs. -->
+<script src="apexmaps.min.js"></script>
+<script src="apexmaps.story.min.js"></script>
+```
+
+- **When it takes effect.** Maps created after registration use the module. A map rendered before
+  it loaded (an async script, a lazy `import()`) picks it up on its next `updateOptions()`, and
+  `updateOptions({})` is enough. `ApexMaps.use()` itself never touches a live map.
+- **Without it the map still draws**, without that feature: a `story` with scenes draws the page's
+  own options, with no scenes and no controls, and `map.story` is `null`. The dev diagnostics give
+  the exact import line and script file. No error, and no watermark for a feature that was not
+  drawn.
+- **One release.** A module carries no copy of the core: it reaches the map through a narrow
+  interface the core hands it. Load it from the same ApexMaps release as the core; a copy built for
+  an incompatible core is not used, and the dev diagnostics say so.
+- **Registering twice is once**, whether through `use()`, the script build, or both.
+- **Types stay in the core.** The module's options are part of `ApexMapsOptions`, so a config is
+  type-checked whether or not the module is loaded.
+- **Styles come with it.** Each map injects the module's stylesheet next to its own, in the document
+  head or the shadow root it renders in. `dist/apexmaps.css` carries every module's rules, for a
+  page that links the stylesheet itself.
+- **SSR-safe.** Importing a module, or loading its script build, writes one `globalThis` slot and
+  touches no DOM.
+- **Frameworks.** The wrappers render the same `ApexMaps` class, so register the module in your app
+  code (`ApexMaps.use(story)` with `ApexMaps` from `apexmaps`) before the component mounts.
 
 ## Frameworks
 
@@ -495,9 +538,15 @@ const spec = map.toSpec()   // JSON-serialisable
 
 A story is a list of scenes in the options. A scene is an absolute map state, and anything it leaves
 out carries over from the scene before, so the map lands on the same picture however the reader got
-there. The scene schema is provisional in 1.x.
+there. The scene schema is provisional in 1.x. Stories are the opt-in story module
+([Opt-in modules](#opt-in-modules)): register it once, or load `apexmaps.story.min.js`.
 
 ```js
+import ApexMaps from 'apexmaps'
+import { story } from 'apexmaps/story'
+
+ApexMaps.use(story)
+
 const map = new ApexMaps(el, {
   geo: { map: 'world/countries@110m', projection: 'orthographic' },
   series: [{ name: 'Days above 35°C', data, drilldown: { map: (c) => (c.key === 'IND' ? 'in/admin1' : null) } }],
@@ -529,6 +578,7 @@ shows both kinds.
 
 ```js
 ApexMaps.setLicense(key)                        // shared across the ApexCharts family
+ApexMaps.use(story)                             // an opt-in module, see Opt-in modules
 ApexMaps.registerMap(id, geometry, meta)        // meta carries source, licence, vintage
 ApexMaps.registerLayout(id, { keyField, cells }) // one equal cell per region
 ApexMaps.registerProjection(name, factory)
@@ -766,7 +816,7 @@ survives the next one.
 | Tooltips, legends, labels, data labels, states and themes | Editorial annotations (`annotations`) |
 | Zoom, pan, pinch, hover, click and box selection, the camera API and the `viewChange` event | `arc` and `line` route series |
 | Joins, including `fuzzyJoin`, and the join diagnostics | Linked selection across maps (`link: { group }`) |
-| Scales, palettes, size legends, responsive rules | Story scenes (`story`) and the story entrance (`chart: { context: 'story' }`) |
+| Scales, palettes, size legends, responsive rules | Story scenes (`story`, counted when the story module is registered and runs them) and the story entrance (`chart: { context: 'story' }`) |
 | Flat fills, in every scale and palette | Pattern fills (`fill: { pattern }`) and image fills (`fill: { image }`) |
 | PNG and SVG export | Presentation mode, map-to-chart morphing, time playback, the WebGL tier *(not built yet)* |
 | The accessibility layer | Raster tile underlay (`geo.tiles`) |

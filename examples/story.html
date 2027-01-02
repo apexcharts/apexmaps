@@ -231,12 +231,21 @@
         <section class="card">
           <h2>The code</h2>
           <p class="note">
-            Scroll is one option, <code>scroll: '.step'</code>, and the steps are ordinary elements
-            on your page. Steps bind to scenes by <code>data-scene</code>, or in order. Under
-            <code>scroll</code> the wheel, drag and the zoom buttons default off, so the page keeps
-            scrolling over the pinned map.
+            Stories live in the opt-in story module, so a page without one does not pay for
+            them: register it once with <code>ApexMaps.use(story)</code>, or load
+            <code>apexmaps.story.min.js</code> with a script tag. Scroll is one option,
+            <code>scroll: '.step'</code>, and the steps are ordinary elements on your page. Steps
+            bind to scenes by <code>data-scene</code>, or in order. Under <code>scroll</code> the
+            wheel, drag and the zoom buttons default off, so the page keeps scrolling over the
+            pinned map.
           </p>
           <pre>
+import ApexMaps from 'apexmaps'
+import { story } from 'apexmaps/story'
+ApexMaps.use(story)   // once, at start-up
+
+// Script tags: &lt;script src="apexmaps.story.min.js"&gt; before or after apexmaps.min.js
+
 new ApexMaps(document.querySelector('#globe'), {
   chart: { height: '100%' },
   geo: { map: 'world/countries@110m', projection: 'orthographic' },
@@ -264,6 +273,10 @@ map.on('sceneChangeEnd', ({ id, exact }) => {})</pre
       </div>
     </main>
 
+    <!-- Stories are the opt-in story module. Its script build registers itself
+         whichever order it loads in; it comes before the core here on purpose,
+         and after it works the same. -->
+    <script src="../dist/apexmaps.story.min.js"></script>
     <script src="../dist/apexmaps.min.js"></script>
     <script src="_shared.js"></script>
     <script>

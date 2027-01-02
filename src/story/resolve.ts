@@ -19,8 +19,7 @@
  * @module story/resolve
  */
 
-import { EASINGS } from '../utils/easing'
-import { layoutKind } from '../core/Layout'
+import { isEasing, layoutKind } from './util'
 import type {
   EasingName,
   GeoOptions,
@@ -702,9 +701,7 @@ function durationOf(value: unknown, where: string, warnings: string[]): number |
 
 function easeOf(value: unknown, where: string, warnings: string[]): EasingName | undefined {
   if (value === undefined) return undefined
-  if (typeof value === 'string' && Object.prototype.hasOwnProperty.call(EASINGS, value)) {
-    return value as EasingName
-  }
+  if (isEasing(value)) return value
   warnings.push(`${where}: ease ${JSON.stringify(value)} is not an easing name, so it is ignored.`)
   return undefined
 }

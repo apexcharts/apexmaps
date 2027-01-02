@@ -4,8 +4,9 @@
  * region says. The scroll driver has its own spec, story-scroll.spec.pw.mjs.
  *
  * Standalone, like shadow-maps.spec.pw.mjs: no test runner, the built IIFE
- * bundle from dist/, and a fake origin served through `page.route`, so the
- * URL is a real one the story can read and write.
+ * bundle and the story module's script build from dist/, and a fake origin
+ * served through `page.route`, so the URL is a real one the story can read
+ * and write.
  *
  *   node e2e/story-step.spec.pw.mjs                 # chromium, firefox and webkit
  *   node e2e/story-step.spec.pw.mjs firefox         # one engine
@@ -23,6 +24,7 @@ const pwDir =
   process.env.PLAYWRIGHT_DIR || path.resolve(here, '../../apexcharts-js/node_modules/playwright')
 const playwright = createRequire(import.meta.url)(pwDir)
 const BUNDLE = readFileSync(path.resolve(here, '../dist/apexmaps.min.js'), 'utf8')
+const STORY = readFileSync(path.resolve(here, '../dist/apexmaps.story.min.js'), 'utf8')
 const ORIGIN = 'https://story.test'
 const ENGINES = process.argv.slice(2).length
   ? process.argv.slice(2)
@@ -31,6 +33,7 @@ const ENGINES = process.argv.slice(2).length
 const PAGE = `<!doctype html><html><head><meta charset="utf-8">
 <style>body { margin: 0; font: 14px sans-serif } .box { width: 700px; height: 420px; margin: 20px }</style>
 <script src="${ORIGIN}/apexmaps.min.js"></script>
+<script src="${ORIGIN}/apexmaps.story.min.js"></script>
 </head><body>
 <button id="before">Before the map</button>
 <div class="box" id="one"></div>
@@ -101,6 +104,9 @@ async function open(
     const url = new URL(route.request().url())
     if (url.pathname === '/apexmaps.min.js') {
       return route.fulfill({ body: BUNDLE, contentType: 'text/javascript' })
+    }
+    if (url.pathname === '/apexmaps.story.min.js') {
+      return route.fulfill({ body: STORY, contentType: 'text/javascript' })
     }
     return route.fulfill({ body: PAGE, contentType: 'text/html' })
   })

@@ -112,6 +112,23 @@ and follows the container. `height="100%"` hands the height to the container:
 The `<apx-map>` element is yours: class and style bindings land there (it is `display: block` by
 default). The element inside it belongs to the map.
 
+## Story scenes
+
+Stories are the opt-in `apexmaps/story` module. Register it once in your app code (`main.ts` is a
+good place), before the first map with a story renders, on the `ApexMaps` class from the core
+package (the component renders that same class):
+
+```ts
+import ApexMaps from 'apexmaps'
+import { story } from 'apexmaps/story'
+
+ApexMaps.use(story)
+```
+
+Then `story` in `options` works as the ApexMaps README describes, and `map.map()?.story` steps it.
+Without the module the map draws its own options, with no scenes, and the dev diagnostics give the
+import line.
+
 ## Using with Ignite UI
 
 From ApexMaps 1.3.0, a map can follow the Ignite UI theme on the page: series colours, text, borders,

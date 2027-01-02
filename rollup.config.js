@@ -60,15 +60,13 @@ function cssInline(emitAsset = true) {
  * own folder, its entry files, the shared contract and the generated release,
  * so it carries no core code; the core bundles may load no module file. Type
  * imports are erased before resolution, so they never reach `load`.
- *
- * The core's deny list grows with the move: `src/story/**` joins it once the
- * core stops loading the story files at runtime.
  */
 const BOUNDARIES = {
   core: {
     deny: [
       'src/story.ts',
       'src/story.global.ts',
+      'src/story/**',
       'src/elevation.ts',
       'src/elevation.global.ts',
       'src/elevation/**',

@@ -36,6 +36,11 @@
  * a key set (before render or inside the 2 seconds), none while the premium
  * trial watermark shows.
  *
+ * The story gate is checked through the shipped module bundle of the same
+ * format (`apexmaps.story.esm.js` beside `apexmaps.esm.js`, and so on): a map
+ * with scenes watermarks only when the story module is registered, since
+ * without it the map draws no scenes.
+ *
  * Usage:
  *   node scripts/check-license-enforcement.mjs              # dist/apexmaps.esm.js, notice on all three
  *   node scripts/check-license-enforcement.mjs <bundle>     # both checks on that bundle
@@ -194,6 +199,9 @@ const BASE = {
 
 /** A licensed feature, so the licence verdict is observable at all. */
 const PREMIUM = { ...BASE, chart: { context: 'story' } }
+
+/** A story with scenes: licensed only when the story module is registered and runs it. */
+const SCENES = { ...BASE, story: { scenes: [{ id: 'a' }, { id: 'b', selection: ['AAA'] }] } }
 
 // --- the keyless notice, one fresh page per case --------------------------------
 
@@ -422,6 +430,45 @@ const CASES = [
   },
 ]
 
+// The story gate through the shipped module bundle beside the core. The slot
+// lives on `globalThis` and every case runs in this one page, so the case
+// without the module clears the slot and runs first: the module registered by
+// the case after it would otherwise leak back into it.
+const STORY_BUNDLE = bundlePath.replace(/apexmaps\.(esm\.js|cjs|min\.js)$/, 'apexmaps.story.$1')
+if (STORY_BUNDLE !== bundlePath && existsSync(STORY_BUNDLE)) {
+  CASES.push(
+    {
+      name: 'story scenes, module not registered',
+      key: '',
+      options: SCENES,
+      clearModules: true,
+      watermark: false,
+    },
+    {
+      name: 'story scenes, module registered',
+      key: '',
+      options: SCENES,
+      story: true,
+      watermark: true,
+    },
+  )
+} else {
+  CASES.push({ name: 'story scenes, module', skip: `${STORY_BUNDLE} missing` })
+}
+
+/** Register the story module the way the bundle's consumers would. */
+async function useStory() {
+  if (STORY_BUNDLE.endsWith('.min.js')) {
+    // A script tag: the script build registers itself, whichever order it loads in.
+    vm.runInThisContext(readFileSync(STORY_BUNDLE, 'utf-8'), { filename: STORY_BUNDLE })
+    return
+  }
+  const loaded = STORY_BUNDLE.endsWith('.cjs')
+    ? createRequire(import.meta.url)(STORY_BUNDLE)
+    : await import(pathToFileURL(STORY_BUNDLE).href)
+  ApexMaps.use(loaded.story)
+}
+
 if (process.env.APEX_TEST_LICENSE_KEY) {
   CASES.push({
     name: 'premium, real signed key',
@@ -479,6 +526,8 @@ async function run(testCase) {
 
   ApexMaps.setLicense('')
   ApexMaps.setLicense(testCase.key)
+  if (testCase.clearModules) delete globalThis.__apexmaps_modules_v1__
+  if (testCase.story) await useStory()
 
   const map = new ApexMaps(el, testCase.options)
   await map.render()
