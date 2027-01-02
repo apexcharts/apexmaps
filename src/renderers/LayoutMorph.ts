@@ -70,6 +70,20 @@ const MIN_SAMPLES = 8
 const MAX_SAMPLES = 192
 
 /**
+ * Most points a morph will move per frame, summed over every region.
+ *
+ * The motion budget counts marks, and a mark is not a unit of cost here: every
+ * frame rebuilds every path string, so the cost is the point count. Measured for
+ * the string build alone, the US states between boundaries and hexagons (about
+ * 11,000 points) take 1.8 ms a frame, and 3,142 county circles moving to new
+ * circles take 25 ms, 37 ms from their outlines: a slideshow, and three to five
+ * times slower on a phone. 40,000 points is about 7 ms on a desktop, which
+ * every state and country map clears and no county map does. Past it the regions
+ * swap, the same outcome as any other morph that declines.
+ */
+export const MAX_POINTS = 40_000
+
+/**
  * Points used to *find* the rotation, as opposed to draw the ring.
  *
  * The search is quadratic, so running it at full resolution on a 192-point ring
@@ -142,9 +156,8 @@ function signedArea(ring: MorphRing): number {
 /**
  * The mean of a ring's vertices.
  *
- * Not the area centroid, deliberately: this is only ever used as the point an
- * unmatched island collapses to, and for that "somewhere inside the shape" is
- * the whole requirement.
+ * Not the area centroid, deliberately: this is only ever used to say roughly
+ * where an unmatched island is, and for that the mean is enough.
  */
 function meanOf(ring: MorphRing): [number, number] {
   let x = 0
@@ -154,6 +167,40 @@ function meanOf(ring: MorphRing): [number, number] {
     y += point[1]
   }
   return [x / ring.length, y / ring.length]
+}
+
+/**
+ * The point on a ring's outline nearest to `p`: where an unmatched island
+ * collapses to, or grows from.
+ *
+ * On the outline rather than in the middle, because every ring is stroked.
+ * An island shrinking into the middle of its region carries its stroke with
+ * it, and a few dozen of them (Michigan's, Florida's keys, California's
+ * Channel Islands) read as white specks drifting across the fill for the
+ * length of the flight. Shrinking onto the outline, each one folds into the
+ * stroke that is already there, nearest where it was.
+ */
+function nearestOnRing(ring: MorphRing, p: [number, number]): [number, number] {
+  let best: [number, number] = ring[0]
+  let bestD = Infinity
+  for (let i = 0, n = ring.length; i < n; i++) {
+    const a = ring[i]
+    const b = ring[(i + 1) % n]
+    const dx = b[0] - a[0]
+    const dy = b[1] - a[1]
+    const length = dx * dx + dy * dy
+    const t = length
+      ? Math.max(0, Math.min(1, ((p[0] - a[0]) * dx + (p[1] - a[1]) * dy) / length))
+      : 0
+    const x = a[0] + t * dx
+    const y = a[1] + t * dy
+    const d = (x - p[0]) ** 2 + (y - p[1]) ** 2
+    if (d < bestD) {
+      bestD = d
+      best = [x, y]
+    }
+  }
+  return best
 }
 
 /** `count` points at equal arc length around a closed ring. */
@@ -235,18 +282,33 @@ function byDescendingArea(rings: MorphRing[]): MorphRing[] {
 }
 
 /**
+ * Points a region will move per frame once its rings are paired: the same
+ * counts {@link pairRings} samples at, worked out without doing the sampling.
+ *
+ * @param a Source rings, biggest first.
+ * @param b Target rings, biggest first.
+ */
+function pairedPoints(a: MorphRing[], b: MorphRing[]): number {
+  let total = 0
+  for (let i = 0; i < Math.max(a.length, b.length); i++) {
+    total += a[i] && b[i] ? sampleCount(a[i], b[i]) : sampleCount(a[i] ?? b[i])
+  }
+  return total
+}
+
+/**
  * Pair a region's rings across the two shapes, resampled and aligned.
  *
  * Ring counts almost never match: Hawaii is eight islands on one side and one
  * hexagon on the other. The shorter side is padded with rings collapsed onto
- * the other side's largest ring, so the extra islands fly into the cell and
- * vanish into it instead of popping out of existence.
+ * the outline of the other side's largest ring, so the extra islands fly to
+ * the edge of the cell and fold into it instead of popping out of existence.
+ *
+ * @param a Source rings, biggest first, so mainland pairs with mainland.
+ * @param b Target rings, biggest first.
  */
-function pairRings(from: MorphRing[], to: MorphRing[]): Tween['rings'] {
-  const a = byDescendingArea(from)
-  const b = byDescendingArea(to)
-  const collapseA = meanOf(a[0])
-  const collapseB = meanOf(b[0])
+function pairRings(a: MorphRing[], b: MorphRing[]): Tween['rings'] {
+  const flip = signedArea(a[0]) * signedArea(b[0]) < 0
   const pairs: Tween['rings'] = []
 
   for (let i = 0; i < Math.max(a.length, b.length); i++) {
@@ -265,14 +327,23 @@ function pairRings(from: MorphRing[], to: MorphRing[]): Tween['rings'] {
       })
     } else if (source) {
       const n = sampleCount(source)
+      const sampled = resample(source, n)
+      // Turned whenever the main ring was turned, so an island keeps winding
+      // the way the mainland does and a hole keeps winding against it. Left
+      // as it was, an island shrinking into the middle of a shape that now
+      // winds the other way is a hole in it under the nonzero rule, and reads
+      // as a white speck crossing the region.
+      if (flip) sampled.reverse()
+      const onto = nearestOnRing(b[0], meanOf(source))
       pairs.push({
-        from: resample(source, n),
-        to: Array.from({ length: n }, () => [...collapseB] as [number, number]),
+        from: sampled,
+        to: Array.from({ length: n }, () => [...onto] as [number, number]),
       })
     } else {
       const n = sampleCount(target)
+      const from = nearestOnRing(a[0], meanOf(target))
       pairs.push({
-        from: Array.from({ length: n }, () => [...collapseA] as [number, number]),
+        from: Array.from({ length: n }, () => [...from] as [number, number]),
         to: resample(target, n),
       })
     }
@@ -296,8 +367,9 @@ export class LayoutMorph {
    * Start a morph, or return null when there is nothing to move.
    *
    * Null is a normal outcome: a pair whose path this cannot sample, a duration
-   * of zero, or a region that is in one representation and not the other are all
-   * cases where the caller should simply keep what the renderer already drew.
+   * of zero, a region that is in one representation and not the other, or more
+   * points in flight than {@link MAX_POINTS} are all cases where the caller
+   * should simply keep what the renderer already drew.
    */
   static run({
     pairs,
@@ -313,18 +385,30 @@ export class LayoutMorph {
   }): LayoutMorph | null {
     if (!pairs.length || duration <= 0 || typeof requestAnimationFrame !== 'function') return null
 
-    const morph = new LayoutMorph()
-    morph.duration = duration
-    morph.ease = resolveEase(ease, 'cubicInOut')
-    morph.onDone = onDone
-
+    // Counted before anything is resampled or aligned. The alignment search is
+    // the expensive part of setting up, and a county map that is going to be
+    // declined should not first pay for three thousand of them.
+    const planned: { el: SVGPathElement; a: MorphRing[]; b: MorphRing[]; to: string }[] = []
+    let points = 0
     for (const pair of pairs) {
       const from = ringsOf(pair.from)
       const to = ringsOf(pair.to)
       if (!from || !to) continue
-      morph.tweens.push({ el: pair.el, rings: pairRings(from, to), to: pair.to })
+      const a = byDescendingArea(from)
+      const b = byDescendingArea(to)
+      points += pairedPoints(a, b)
+      if (points > MAX_POINTS) return null
+      planned.push({ el: pair.el, a, b, to: pair.to })
     }
-    if (!morph.tweens.length) return null
+    if (!planned.length) return null
+
+    const morph = new LayoutMorph()
+    morph.duration = duration
+    morph.ease = resolveEase(ease, 'cubicInOut')
+    morph.onDone = onDone
+    for (const { el, a, b, to } of planned) {
+      morph.tweens.push({ el, rings: pairRings(a, b), to })
+    }
 
     // Paint the start before asking for a frame, so the first thing the reader
     // sees is the old shape in the new place rather than one frame of the new

@@ -192,8 +192,12 @@ function lattice(pack: LayoutPack): Lattice {
 /**
  * Signed area under the y-up convention, which is the one `d3-geo` reads even
  * though these coordinates are drawn with y growing downward.
+ *
+ * Exported for `geo/Dorling`, whose circles reach the same ingest through the
+ * same identity projection, so the two layouts agree on winding by sharing the
+ * test rather than by keeping two copies of it in step.
  */
-function signedArea(ring: Array<[number, number]>): number {
+export function signedArea(ring: Array<[number, number]>): number {
   let sum = 0
   for (let i = 0; i < ring.length - 1; i++) {
     sum += ring[i][0] * ring[i + 1][1] - ring[i + 1][0] * ring[i][1]

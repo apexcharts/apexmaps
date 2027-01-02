@@ -235,6 +235,64 @@ describe('premium gating', () => {
     })
   }
 
+  describe('a Dorling layout, under gridLayout', () => {
+    // Computed from the boundaries rather than named as a pack, so nothing in
+    // the geometry's provenance says "layout" until it has been drawn. The gate
+    // has to answer from the option as well.
+    const DORLING = { geo: { map: BOX, layout: 'dorling' } }
+
+    it('watermarks an unlicensed Dorling layout, short form and options form', async () => {
+      expect(await watermarked(DORLING)).toBe(true)
+      expect(await watermarked({ geo: { map: BOX, layout: { type: 'dorling', gap: 2 } } })).toBe(
+        true,
+      )
+    })
+
+    it('clears the watermark when the Dorling layout is turned off', async () => {
+      const map = new ApexMaps(el, { ...BASE, ...DORLING } as never)
+      await map.render()
+      expect(el.querySelector(WATERMARK)).not.toBeNull()
+      await map.updateOptions({ geo: { layout: null } } as never)
+      expect(el.querySelector(WATERMARK)).toBeNull()
+      map.destroy()
+    })
+
+    it('is due the watermark while its geometry is still loading', async () => {
+      // The pending geometry's meta is the boundary pack's, which has no
+      // layout, so reading it alone let a keyless page's notice go out as if
+      // the map were free, just before the watermark landed.
+      let release: (data: unknown) => void = () => {}
+      ApexMaps.registerMap(
+        'testOnly/slow-dorling',
+        () => new Promise((resolve) => (release = resolve)) as never,
+      )
+      const due = (m: ApexMaps) =>
+        (m as unknown as { _premiumMarkDue(): boolean })._premiumMarkDue()
+
+      const other = document.createElement('div')
+      document.body.appendChild(other)
+      const free = new ApexMaps(other, { ...BASE, geo: { map: 'testOnly/slow-dorling' } } as never)
+      const freeRendering = free.render()
+      expect(due(free)).toBe(false)
+
+      const map = new ApexMaps(el, {
+        ...BASE,
+        geo: { map: 'testOnly/slow-dorling', layout: 'dorling' },
+      } as never)
+      const rendering = map.render()
+      expect(due(map)).toBe(true)
+      expect(el.querySelector(WATERMARK)).toBeNull()
+
+      release(BOX)
+      await Promise.all([rendering, freeRendering])
+      expect(el.querySelector(WATERMARK)).not.toBeNull()
+      expect(other.querySelector(WATERMARK)).toBeNull()
+      map.destroy()
+      free.destroy()
+      other.remove()
+    })
+  })
+
   it('has a live gate, or a declared reason, for every premium feature', () => {
     const covered = new Set([...Object.keys(ACTIVATES), ...UNBUILT])
     const orphans = PREMIUM_FEATURES.filter((feature) => !covered.has(feature))

@@ -51,6 +51,13 @@ export class Viewport {
   camera: CameraState = { k: 1, x: 0, y: 0 }
   /** World-space bounds of the fitted content. */
   worldBounds: WorldBounds | null = null
+  /**
+   * The box the last fit framed, as `frameBounds` would measure it for the same
+   * object: the bounds, or across the seam the side it chose. Kept because a
+   * Dorling layout is framed by exactly this box, and measuring it again is one
+   * more pass over every boundary, about 9 ms for the US states at 10m.
+   */
+  fittedFrame: WorldBounds | null = null
   /** The projection as specified, to tell a resize's rebuild from a new projection. */
   private _projectionKey = ''
   /**
@@ -198,6 +205,11 @@ export class Viewport {
     }
 
     this.worldBounds = this.measure(object)
+    this.fittedFrame =
+      (typeof this.projection.fitExtent === 'function' &&
+        this._crossesSeam(object) &&
+        this._seamSide(object)) ||
+      this.worldBounds
   }
 
   /**

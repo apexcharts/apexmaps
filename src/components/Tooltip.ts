@@ -86,6 +86,7 @@ export class Tooltip {
     series,
     format,
     noData = 'No data',
+    size,
   }: {
     feature: { key?: string; name?: string }
     value: number | null
@@ -94,6 +95,16 @@ export class Tooltip {
     format?: (v: number) => string
     /** `locale.noData`, for a series with no scale to carry its own label. */
     noData?: string
+    /**
+     * What a Dorling circle is sized by, and the size. A circle's size is half
+     * of what it says, and unlike its colour it cannot be read off a legend
+     * swatch to the nearest class, so the number is given. Left out when it is
+     * the value the row above already shows. `field` is kept out of the extras
+     * below, which would otherwise show the same number under its raw name.
+     * `only` drops the value row, for the plain basemap, whose value is always
+     * "No data" and would say the opposite of the size beneath it.
+     */
+    size?: { label: string; value: number | null; field?: string; only?: boolean }
   }): string {
     const title = Tooltip.defaultTitle(feature)
     const seriesName = series?.config?.name
@@ -105,20 +116,34 @@ export class Tooltip {
     if (feature.key && feature.name && feature.key !== feature.name) {
       rows.push(`<div class="apexmaps-tooltip-key">${escapeHtml(feature.key)}</div>`)
     }
-    rows.push(
-      `<div class="apexmaps-tooltip-row">` +
-        (seriesName
-          ? `<span class="apexmaps-tooltip-label">${escapeHtml(seriesName)}</span>`
-          : '') +
-        `<span class="apexmaps-tooltip-value">${escapeHtml(formatted)}</span>` +
-        `</div>`,
-    )
+    if (!size?.only) {
+      rows.push(
+        `<div class="apexmaps-tooltip-row">` +
+          (seriesName
+            ? `<span class="apexmaps-tooltip-label">${escapeHtml(seriesName)}</span>`
+            : '') +
+          `<span class="apexmaps-tooltip-value">${escapeHtml(formatted)}</span>` +
+          `</div>`,
+      )
+    }
+    if (size && (size.only || size.value !== value)) {
+      const shown = size.value == null ? noData : Tooltip.defaultValue(size.value, format)
+      rows.push(
+        `<div class="apexmaps-tooltip-row apexmaps-tooltip-size">` +
+          `<span class="apexmaps-tooltip-label">${escapeHtml(size.label)}</span>` +
+          `<span class="apexmaps-tooltip-value">${escapeHtml(shown)}</span>` +
+          `</div>`,
+      )
+    }
 
     // Surface the raw datum's other numeric fields, which saves a round trip to
     // the console when the value looks wrong.
     if (datum && typeof datum === 'object') {
       const extras = Object.entries(datum as Record<string, unknown>)
-        .filter(([k, v]) => k !== 'value' && (typeof v === 'number' || typeof v === 'string'))
+        .filter(
+          ([k, v]) =>
+            k !== 'value' && k !== size?.field && (typeof v === 'number' || typeof v === 'string'),
+        )
         .slice(0, 3)
       for (const [k, v] of extras) {
         rows.push(

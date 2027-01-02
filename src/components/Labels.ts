@@ -608,8 +608,12 @@ type FeatureGeometry = NonNullable<NormalizedFeature['geometry']>
  * The largest polygon of a MultiPolygon, measured as projected, or the geometry
  * itself. Projected rather than spherical so that on a globe a part turned
  * away from the reader, which projects to nothing, never wins.
+ *
+ * Exported for the Dorling layout, which seeds each circle where the region's
+ * label would sit, and for the same reason: France's circle belongs over
+ * France, not out in the Atlantic towards French Guiana.
  */
-function mainPart(path: GeoPathLike, geometry: FeatureGeometry): FeatureGeometry {
+export function mainPart(path: GeoPathLike, geometry: FeatureGeometry): FeatureGeometry {
   if (geometry.type !== 'MultiPolygon' || geometry.coordinates.length < 2) return geometry
   let best: FeatureGeometry | null = null
   let bestArea = 0
