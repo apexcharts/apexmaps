@@ -11,7 +11,7 @@
  * @module core/Config
  */
 
-import type { ApexMapsOptions, ResolvedOptions, Series, SeriesType } from '../types'
+import type { ApexMapsOptions, GeoOptions, ResolvedOptions, Series, SeriesType } from '../types'
 
 /** A fresh defaults tree. Never shared between instances. */
 export function defaults(): ResolvedOptions {
@@ -192,6 +192,12 @@ export function defaults(): ResolvedOptions {
     debug: { enabled: 'auto', joinDiagnostics: true },
 
     responsive: [],
+
+    /**
+     * A sequence of map states. Only `scenes` has a default here: the rest
+     * depend on each other and are filled in by the story itself.
+     */
+    story: { scenes: [] },
   } as unknown as ResolvedOptions
 }
 
@@ -364,18 +370,82 @@ export function buildConfig(options?: ApexMapsOptions): ResolvedOptions {
   const cfg = merge(defaults(), source ?? {})
   if (opaqueMap) cfg.geo.map = map
 
-  // `chart.type` seeds series that omit their own type, so the single-series
-  // shorthand `{ chart: { type: 'choropleth' }, series: [{ data }] }` works.
-  cfg.series = (cfg.series ?? []).map((s) => {
-    const type = (s?.type ?? cfg.chart.type ?? 'choropleth') as SeriesType
-    return merge(seriesDefaults(type), s ?? {}) as unknown as Series
-  })
+  cfg.series = resolveSeries(cfg.series, cfg.chart.type)
 
-  if (cfg.chart.context === 'story' && options?.chart?.animations?.entrance === undefined) {
+  // A story implies the story entrance when the page named no context: the
+  // alias and the feature then mean the same thing. A context the page did
+  // name ('dashboard') still wins, and so does an explicit `entrance`.
+  const context = options?.chart?.context ?? (hasScenes(cfg.story) ? 'story' : undefined)
+  if (context === 'story' && options?.chart?.animations?.entrance === undefined) {
     cfg.chart.animations = { ...cfg.chart.animations, entrance: true }
   }
 
   return cfg
+}
+
+/** Whether a `story` option has any scenes, which is what turns a story on. */
+export function hasScenes(story: unknown): boolean {
+  const scenes = (story as { scenes?: unknown } | null | undefined)?.scenes
+  return Array.isArray(scenes) && scenes.length > 0
+}
+
+/**
+ * Series with their type's defaults filled in. `chart.type` seeds series that
+ * omit their own type, so the single-series shorthand
+ * `{ chart: { type: 'choropleth' }, series: [{ data }] }` works.
+ */
+function resolveSeries(
+  series: readonly Series[] | undefined,
+  chartType: SeriesType | undefined,
+): Series[] {
+  return (series ?? []).map((s) => {
+    const type = (s?.type ?? chartType ?? 'choropleth') as SeriesType
+    return merge(seriesDefaults(type), s ?? {}) as unknown as Series
+  })
+}
+
+/**
+ * Map state a story scene sets, laid over the resolved options.
+ *
+ * Kept out of `userOptions` on purpose. `updateSeries` and `updateOptions` both
+ * write there and `toSpec()` serialises what comes of it, so a scene written
+ * through either would land in a saved spec, and the next options a framework
+ * binding hands over would wipe it.
+ *
+ * @internal
+ */
+export interface SceneOverlay {
+  /** Drawn in place of the configured `series`, whole. */
+  series?: readonly Series[]
+  /**
+   * Stands in for `geo.layout`, and accepts whatever that does. `'none'` draws
+   * real boundaries whatever `geo.layout` says. Absent, `geo.layout` decides.
+   */
+  layout?: NonNullable<GeoOptions['layout']> | 'none'
+}
+
+/**
+ * The resolved options with a scene's state laid over them.
+ *
+ * Applied last, after the `responsive` rules, because a scene is the most
+ * specific thing that can say what the map shows. The series go through the
+ * same defaults as configured ones, and the layout lands in `geo.layout`, so
+ * everything downstream reads it exactly as if the page had set it.
+ *
+ * @internal
+ */
+export function applySceneOverlay(
+  config: ResolvedOptions,
+  overlay: SceneOverlay | null,
+): ResolvedOptions {
+  if (!overlay) return config
+  let out = config
+  if (overlay.series) out = { ...out, series: resolveSeries(overlay.series, out.chart.type) }
+  if (overlay.layout !== undefined) {
+    const layout = overlay.layout === 'none' ? null : overlay.layout
+    out = { ...out, geo: { ...out.geo, layout } }
+  }
+  return out
 }
 
 /**

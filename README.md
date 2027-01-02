@@ -6,8 +6,9 @@ Interactive geographic data visualization and storytelling for the ApexCharts ec
 > versioning: breaking changes wait for a major. The engine, seven series (choropleth, pixel,
 > bubble, marker, hexbin, arc, line), hex tile layouts and the morph between them, projections, joins,
 > scales, pattern and image fills, legend, tooltip, labels, annotations, camera, geometry registry,
-> drilldown, clustering, selection, accessibility layer and raster tile underlay are shipped and
-> tested. The story engine is not built yet.
+> drilldown, clustering, selection, accessibility layer, raster tile underlay and story scenes are
+> shipped and tested. The story scene schema is provisional in 1.x: it may still change in a minor
+> release.
 
 ```js
 import ApexMaps from 'apexmaps'
@@ -43,9 +44,10 @@ classification, legend, label or tooltip configuration: the defaults are meant t
 | Scales | quantile, equal interval, Jenks, threshold, linear, log, sqrt, ordinal; OkLab-sampled ramps; 17 palettes; automatic diverging selection; square-root size scales with nested-circle legends |
 | Fills | Flat colour, or eight pattern tiles with automatic ink contrast and patterned legend swatches&nbsp;†, or an image per region clipped to its outline&nbsp;† |
 | Interaction | Anchored wheel zoom, inertial pan, pinch, double-click zoom, on-screen zoom controls, versor globe dragging on `orthographic`, hover states, click and box selection with dimming, cross-map linked selection&nbsp;†, legend class muting, drilldown with automatic parent detection and a breadcrumb&nbsp;† |
-| Camera | `flyTo` (Van Wijk zoom-and-pan path), `easeTo`, `jumpTo`, `fitBounds`, `frameFeature`, `resetView`, interruptible and retargeting; on azimuthal projections a move to a place turns the sphere (quaternion slerp) instead of panning |
+| Camera | `flyTo` (Van Wijk zoom-and-pan path), `easeTo`, `jumpTo`, `fitBounds`, `frameFeature`, `resetView`, interruptible and retargeting, each resolving whether it landed; `setView` for an absolute view (features, a box, the data or the world, a place at a zoom, or an exact rotation) that lands the same from anywhere; on azimuthal projections a move to a place turns the sphere (quaternion slerp) instead of panning |
+| Story | `story`&nbsp;†: a list of scenes, each a whole map state (view, drill trail, layout, series, selection, which annotations show), stepped by the page's scroll, by controls on the map, by PageUp and PageDown, by autoplay or through `map.story`. Latest wins: a fling past five steps or a reversal mid drill lands exactly on the scene last asked for, and reduced motion lands the same scene as a cut. A deep link keeps the scene in the URL. The scene schema is provisional in 1.x |
 | Components | Classed, gradient and nested-circle legends with a hover marker that tracks the pointer along the bar, HTML tooltips with edge flipping, collision-avoiding labels that take light or dark text from the region under them (or from the halo you set), editorial annotations&nbsp;† |
-| Accessibility | ARIA roles, auto-generated description, roving-tabindex keyboard navigation, live-region announcements that name and format each area the way the default tooltip does, through `tooltip.valueFormatter` (or as `a11y.announcementFormatter` writes them), optional data table, `prefers-reduced-motion`, and every string the map writes itself (zoom buttons, breadcrumb, table headings, announcements) translatable through `locale` |
+| Accessibility | ARIA roles, auto-generated description, roving-tabindex keyboard navigation, live-region announcements that name and format each area the way the default tooltip does, through `tooltip.valueFormatter` (or as `a11y.announcementFormatter` writes them), optional data table, `prefers-reduced-motion`, and every string the map writes itself (zoom buttons, story controls, breadcrumb, table headings, announcements) translatable through `locale` |
 | Platform | TypeScript source with a discriminated `Series` union, ESM / UMD / IIFE builds, emitted declarations, SSR-safe import, 82 kB gzipped core |
 | Frameworks | [`react-apexmaps`](wrappers/react), [`vue-apexmaps`](wrappers/vue) and [`ngx-apexmaps`](wrappers/angular), typed against this package's own options |
 
@@ -354,15 +356,52 @@ map.zoomIn(); map.zoomOut()     // one step, what the buttons and the +/- keys d
 await map.resetView()           // back to the opening fit, and a globe's opening spin
 map.rotateTo([-25, -18])        // turns the sphere, on a projection that can be turned
 await map.frameFeature('FRA', { padding: 40 })
+await map.setView({ fit: ['FRA', 'DEU'] })             // absolute: the same view from anywhere
+await map.setView({ center: [2.35, 48.85], zoom: 8 })   // zoom is map.zoom's camera scale
+const landed = await map.setView({ rotate: [-10, -45, 0] }) // false if a gesture took over
 await map.drillTo('FRA')        // as a click would; drillUp() / drillUp(Infinity) climb back
 map.setSelection(['FRA', 'DEU'])
 map.updateSeries([{ name: 'Unemployment rate', joinBy: ['iso_a3', 'code'], data: next }])
 await map.updateOptions({ geo: { projection: 'mercator' } })
 map.on('featureClick', ({ key, value, datum }) => {})
-map.on('viewChange', ({ bounds, center, zoom }) => {})   // every pan and zoom frame
+map.on('viewChange', ({ bounds, center, zoom, rotate }) => {})   // every pan, zoom and turn
 map.getView()                   // the same, now
 const spec = map.toSpec()   // JSON-serialisable
 ```
+
+### Story scenes
+
+A story is a list of scenes in the options. A scene is an absolute map state, and anything it leaves
+out carries over from the scene before, so the map lands on the same picture however the reader got
+there. The scene schema is provisional in 1.x.
+
+```js
+const map = new ApexMaps(el, {
+  geo: { map: 'world/countries@110m', projection: 'orthographic' },
+  series: [{ name: 'Days above 35°C', data, drilldown: { map: (c) => (c.key === 'IND' ? 'in/admin1' : null) } }],
+  annotations: { features: [{ id: 'mh-note', key: 'IN-MH', label: 'Maharashtra' }] },
+  story: {
+    scroll: { steps: '.step', line: 0.6 }, // or leave it out for controls on the map
+    deepLink: true,                        // ?scene=india opens on that scene
+    scenes: [
+      { id: 'planet', label: 'A warming planet', view: { rotate: [-20, -15] } },
+      { id: 'india', label: 'India', view: { fit: ['IND'], padding: 48 } },
+      { id: 'states', label: 'Inside India', drillPath: ['IND'] },
+      { id: 'mh', label: 'Maharashtra', selection: ['IN-MH'], annotations: ['mh-note'], view: { fit: ['IN-MH'] } },
+      { id: 'back', drillPath: [], view: null },
+    ],
+  },
+})
+
+await map.story.goTo('india')   // true once landed, false if a newer request won
+map.story.next(); map.story.prev(); map.story.play(); map.story.pause()
+map.on('sceneChange', ({ id, trigger }) => {})       // the target moved
+map.on('sceneChangeEnd', ({ id, exact }) => {})      // it landed
+```
+
+In a scroll story the wheel, drag, globe spin and zoom buttons default off so the page keeps
+scrolling over the pinned map; set them in `interaction` to keep them. [`examples/story.html`](examples/story.html)
+shows both kinds.
 
 ### Statics
 
@@ -605,7 +644,7 @@ survives the next one.
 | Tooltips, legends, labels, data labels, states and themes | Editorial annotations (`annotations`) |
 | Zoom, pan, pinch, hover, click and box selection, the camera API and the `viewChange` event | `arc` and `line` route series |
 | Joins, including `fuzzyJoin`, and the join diagnostics | Linked selection across maps (`link: { group }`) |
-| Scales, palettes, size legends, responsive rules | Story mode (`chart: { context: 'story' }`) |
+| Scales, palettes, size legends, responsive rules | Story scenes (`story`) and the story entrance (`chart: { context: 'story' }`) |
 | Flat fills, in every scale and palette | Pattern fills (`fill: { pattern }`) and image fills (`fill: { image }`) |
 | PNG and SVG export | Presentation mode, map-to-chart morphing, time playback, the WebGL tier *(not built yet)* |
 | The accessibility layer | Raster tile underlay (`geo.tiles`) |

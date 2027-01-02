@@ -505,6 +505,18 @@ export class ZoomPan {
     this._inertiaRaf = requestAnimationFrame(step)
   }
 
+  /**
+   * Halt a pan or spin still coasting after the reader let go.
+   *
+   * The glide writes the camera from its own frame loop, so `camera.stop()`
+   * does not reach it, and a camera move started under it would be dragged off
+   * course frame by frame. Anything that moves the camera on the host's behalf
+   * calls this first.
+   */
+  stop(): void {
+    this._stopInertia()
+  }
+
   private _stopInertia(): void {
     // The globe's glide is momentum too, and every caller of this means "stop
     // whatever is still moving before I start something new".

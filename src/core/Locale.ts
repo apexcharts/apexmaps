@@ -28,6 +28,16 @@ export const DEFAULT_LOCALE: ResolvedLocale = {
     announceIn: 'Showing {count} {level} in {where}. Press Escape to go back.',
     areas: 'areas',
   },
+  story: {
+    scene: 'Scene {index} of {count}',
+    sceneLabelled: 'Scene {index} of {count}: {label}',
+    group: 'Story',
+    previous: 'Previous scene',
+    next: 'Next scene',
+    play: 'Play story',
+    pause: 'Pause story',
+    counter: '{index} / {count}',
+  },
 }
 
 /**

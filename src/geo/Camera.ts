@@ -15,7 +15,7 @@
  * The camera is a screen-space transform and cannot reach the far side of a
  * globe by any amount of translating, so where `viewport.supportsRecentre()`
  * says so, the same `flyTo({ center })` turns the sphere instead. See
- * `_resolveMove`.
+ * `resolveMove`.
  *
  * @module geo/Camera
  */
@@ -27,11 +27,22 @@ import type { EasingFn } from '../utils/easing'
 import { rotation as anglesOf, slerp, versor } from './Versor'
 import type { Rotation } from './Versor'
 import type { Viewport } from './Viewport'
-import type { CameraState, LonLat, Padding, ScreenPoint, WorldBounds } from '../types'
+import type {
+  CameraState,
+  LonLat,
+  Padding,
+  RotateAngles,
+  ScreenPoint,
+  ViewTransition,
+  WorldBounds,
+} from '../types'
 
 /**
  * Everything a camera move can target. Mutually exclusive in practice: `bounds`
  * wins, then `center`, then a bare `zoom`, then raw `k`/`x`/`y`.
+ *
+ * `rotate` is the exception, because it is not a framing but a turn of the
+ * sphere, and it combines with any of them.
  */
 export interface CameraTarget {
   /** Geographic centre. */
@@ -46,6 +57,16 @@ export interface CameraTarget {
   /** Raw camera translate. Advanced. */
   x?: number
   y?: number
+  /**
+   * The rotation to turn the sphere to, animated with the rest of the move. A
+   * gamma left out is 0. Ignored on a projection that cannot turn.
+   *
+   * With a `center` on a globe the centre already decides lambda and phi, so
+   * only the gamma is taken from here. The framing is resolved against the
+   * sphere as it will be once turned, so a `center` or `bounds` lands where it
+   * would after the turn rather than before it.
+   */
+  rotate?: RotateAngles
 }
 
 export interface TransitionOptions {
@@ -68,7 +89,7 @@ export type ZoomInterpolator = ((t: number) => [number, number, number]) & {
 }
 
 /** Where a move ends up: a camera state, and on a globe a rotation too. */
-interface ResolvedMove {
+export interface ResolvedMove {
   camera: CameraState | null
   /** Null when the projection is not re-centred by rotating. */
   rotation: Rotation | null
@@ -180,7 +201,14 @@ export class Camera {
   readonly onRotate: () => void
   options: Required<CameraOptions>
   private _raf: number | null = null
-  private _resolve: (() => void) | null = null
+  private _resolve: ((landed: boolean) => void) | null = null
+  /**
+   * Bumped by `stop()`, which every move calls first, so a move can tell that it
+   * has been stopped or replaced. A frame reports the camera to the host, whose
+   * public event handlers may start or stop a move right there, in the middle of
+   * the frame; the frame has to notice that before writing anything else.
+   */
+  private _generation = 0
 
   constructor({
     viewport,
@@ -223,8 +251,12 @@ export class Camera {
    * Stop any in-flight move, leaving the camera wherever it is. Called by every
    * new move so transitions retarget instead of fighting.
    *
+   * The stopped move's promise resolves `false`. It used to resolve exactly as a
+   * finished one did, so nothing awaiting a move could tell whether the camera
+   * had arrived or been taken somewhere else on the way.
    */
   stop(): void {
+    this._generation++
     if (this._raf !== null) {
       cancelAnimationFrame(this._raf)
       this._raf = null
@@ -232,7 +264,7 @@ export class Camera {
     if (this._resolve) {
       const r = this._resolve
       this._resolve = null
-      r()
+      r(false)
     }
   }
 
@@ -267,12 +299,15 @@ export class Camera {
    */
   jumpTo(target: CameraTarget): void {
     this.stop()
-    const move = this._resolveMove(target)
+    const generation = this._generation
+    const move = this.resolveMove(target)
     // The rotation goes first: the camera state was resolved against the sphere
     // in its destination orientation, so applying it to the old one would put
     // the map somewhere neither state describes, if only for an instant.
     if (move.rotation) this._rotate(move.rotation)
-    if (move.camera) this.set(move.camera)
+    // A `rotate` handler may have moved the camera somewhere else already, and
+    // that later request wins.
+    if (move.camera && this._generation === generation) this.set(move.camera)
   }
 
   /**
@@ -282,31 +317,37 @@ export class Camera {
    * Fixed is the contract, rotation included: unlike `flyTo` this does not
    * stretch its duration to suit a half-turn, because a caller who asked for
    * 400 ms asked for 400 ms.
+   *
+   * Resolves `true` once the camera has arrived, and `false` if the move was
+   * stopped or superseded on the way, or the target resolves to nowhere.
    */
-  easeTo(target: CameraTarget & TransitionOptions): Promise<void> {
-    const move = this._resolveMove(target)
+  easeTo(target: CameraTarget & TransitionOptions): Promise<boolean> {
+    const move = this.resolveMove(target)
     const next = move.camera
-    if (!next && !move.rotation) return Promise.resolve()
+    if (!next && !move.rotation) return Promise.resolve(false)
 
     const duration = target.duration ?? 400
     if (!isPlayable(duration) || prefersReducedMotion()) {
       this.jumpTo(target)
-      return Promise.resolve()
+      return Promise.resolve(true)
     }
 
     const from = { ...this.state }
     const turn = this._turn(move.rotation)
     const ease = resolveEase(target.ease)
-    return this._run(duration, (t) => {
+    return this._run(duration, (t, live) => {
       const e = ease(t)
       turn?.(e)
-      if (next) {
-        this.set({
-          k: from.k + (next.k - from.k) * e,
-          x: from.x + (next.x - from.x) * e,
-          y: from.y + (next.y - from.y) * e,
-        })
-      }
+      if (!next || !live()) return
+      // The last frame writes the target itself: `from + (next - from) * 1` is
+      // not always `next` in floating point, and a move to a view should land
+      // on it, so the same view asked for twice compares equal.
+      if (t >= 1) return this.set(next)
+      this.set({
+        k: from.k + (next.k - from.k) * e,
+        x: from.x + (next.x - from.x) * e,
+        y: from.y + (next.y - from.y) * e,
+      })
     })
   }
 
@@ -320,16 +361,17 @@ export class Camera {
    * one that will be sets the pace, and whichever of the two motions needs
    * longer decides, so the zoom and the rotation land together.
    *
+   * Resolves as `easeTo` does: `true` on arrival, `false` if stopped first.
    */
   flyTo(
     target: CameraTarget & TransitionOptions & { speed?: number; curve?: number },
-  ): Promise<void> {
-    const move = this._resolveMove(target)
+  ): Promise<boolean> {
+    const move = this.resolveMove(target)
     const next = move.camera
-    if (!next && !move.rotation) return Promise.resolve()
+    if (!next && !move.rotation) return Promise.resolve(false)
     if (prefersReducedMotion()) {
       this.jumpTo(target)
-      return Promise.resolve()
+      return Promise.resolve(true)
     }
 
     const vp = this.viewport
@@ -350,7 +392,7 @@ export class Camera {
       w / landing.k,
     ]
 
-    const spin = move.rotation ? rotationDuration(vp.subObserver(), invertRotation(move.rotation)) : 0
+    const spin = move.rotation ? this._spinDuration(move.rotation, !!target.rotate) : 0
     const turn = this._turn(move.rotation)
 
     const curve = target.curve ?? this.options.curve
@@ -363,13 +405,17 @@ export class Camera {
     // writes NaN into the camera for good, so it lands the way `easeTo` does.
     if (!isPlayable(duration)) {
       this.jumpTo(target)
-      return Promise.resolve()
+      return Promise.resolve(true)
     }
     const ease = resolveEase(target.ease ?? 'cubicInOut')
 
-    return this._run(duration, (t) => {
+    return this._run(duration, (t, live) => {
       const e = ease(t)
       turn?.(e)
+      if (!live()) return
+      // Exact on the last frame, for the reason `easeTo` gives: the arc at t = 1
+      // is floating point, and lands a fraction of a pixel off the target.
+      if (t >= 1) return this.set(landing)
       const [cx, cy, width] = interp(e)
       const k = w / width
       this.set({ k, x: vp.width / 2 - cx * k, y: vp.height / 2 - cy * k })
@@ -377,8 +423,8 @@ export class Camera {
   }
 
   /**
-   * Frame a world-space bounding box (padding-aware).
-   *
+   * Frame a world-space bounding box (padding-aware). Resolves as the move it
+   * makes does: `true` on arrival, `false` if stopped first.
    */
   fitBounds(
     bounds: WorldBounds,
@@ -386,20 +432,48 @@ export class Camera {
       padding?: Padding
       maxZoom?: number
       duration?: number
-      transition?: 'fly' | 'ease' | 'jump'
+      transition?: ViewTransition
     } = {},
-  ): Promise<void> {
+  ): Promise<boolean> {
     const { transition = 'fly', ...rest } = options
-    const next = this.viewport.cameraForBounds(bounds, {
-      padding: rest.padding ?? 24,
-      maxZoom: rest.maxZoom ?? this.options.maxZoom,
-    })
+    const next = this.cameraForBounds(bounds, rest)
     if (transition === 'jump') {
       this.jumpTo(next)
-      return Promise.resolve()
+      return Promise.resolve(true)
     }
     if (transition === 'ease') return this.easeTo({ ...next, duration: rest.duration })
     return this.flyTo({ ...next, duration: rest.duration })
+  }
+
+  /**
+   * The camera state that frames a world-space box, inside this camera's zoom
+   * range and centred on the box.
+   *
+   * The viewport's own `cameraForBounds` knows nothing of a minimum zoom, and
+   * `set` then clamped the scale up to it while keeping the translate worked out
+   * for the smaller scale. Anything too big to fit at the minimum zoom (the
+   * whole world on a map of one country, say) landed off centre, pushed towards
+   * the bottom right by however far the clamp had moved the scale. Here the
+   * scale is clamped first and the translate recomputed about the same point, so
+   * the box's centre stays in the middle of the padded area either way.
+   */
+  cameraForBounds(
+    bounds: WorldBounds,
+    { padding, maxZoom }: { padding?: Padding; maxZoom?: number } = {},
+  ): CameraState {
+    const fitted = this.viewport.cameraForBounds(bounds, {
+      padding: padding ?? 24,
+      maxZoom: maxZoom ?? this.options.maxZoom,
+    })
+    const k = clamp(fitted.k, this.options.minZoom, this.options.maxZoom)
+    if (k === fitted.k) return fitted
+    // The screen point the box's centre was placed on, which is the middle of
+    // the padded area: keep it there at the clamped scale.
+    const cx = (bounds[0][0] + bounds[1][0]) / 2
+    const cy = (bounds[0][1] + bounds[1][1]) / 2
+    const sx = fitted.x + cx * fitted.k
+    const sy = fitted.y + cy * fitted.k
+    return { k, x: sx - cx * k, y: sy - cy * k }
   }
 
   /**
@@ -435,8 +509,11 @@ export class Camera {
    * old sphere, the target still reads as being off on the far side, and the
    * camera would dutifully pan the screen there on top of a rotation that had
    * already brought it home.
+   *
+   * Public so a caller can tell whether a move would go anywhere before making
+   * it: the story skips a view it is already on, rather than flying in place.
    */
-  private _resolveMove(target: CameraTarget): ResolvedMove {
+  resolveMove(target: CameraTarget): ResolvedMove {
     const rotation = this._rotationFor(target)
     if (!rotation) return { camera: this._resolveTarget(target), rotation: null }
     return {
@@ -447,10 +524,34 @@ export class Camera {
 
   /** The destination rotation, or null when this move does not turn the sphere. */
   private _rotationFor(target: CameraTarget): Rotation | null {
-    if (!target.center || !this.viewport.supportsRecentre()) return null
-    const [lon, lat] = target.center
-    if (!Number.isFinite(lon) || !Number.isFinite(lat)) return null
-    return this.viewport.rotationFor(target.center)
+    const asked = this.viewport.rotatable ? rotationOf(target.rotate) : null
+    const center = target.center
+    if (center && this.viewport.supportsRecentre()) {
+      const [lon, lat] = center
+      if (Number.isFinite(lon) && Number.isFinite(lat)) {
+        const facing = this.viewport.rotationFor(center)
+        // The centre decides which way the sphere faces, and a `rotate` alongside
+        // it can only say how it is rolled.
+        return asked ? [facing[0], facing[1], asked[2]] : facing
+      }
+    }
+    return asked
+  }
+
+  /**
+   * How long a turn takes, unhurried, before `speed` and the floor.
+   *
+   * A move to a `center` is paced by how far the place facing the viewer
+   * travels, which is what it has always been. A `rotate` can also roll the
+   * sphere about the line of sight, which moves that place nowhere and would
+   * otherwise count as no distance at all, so the roll is counted as well and
+   * the longer of the two decides.
+   */
+  private _spinDuration(to: Rotation, rolls: boolean): number {
+    const travel = rotationDuration(this.viewport.subObserver(), invertRotation(to))
+    if (!rolls) return travel
+    const roll = Math.abs(wrapDegrees(to[2] - this.viewport.rotation[2]))
+    return Math.max(travel, roll * RADIANS * ROTATE_MS_PER_RADIAN)
   }
 
   /**
@@ -464,7 +565,11 @@ export class Camera {
    */
   private _turn(to: Rotation | null): ((t: number) => void) | null {
     if (!to) return null
-    const q0 = versor(this.viewport.rotation)
+    // Already there: a move that only zooms a globe facing the right way would
+    // otherwise reproject every path on every frame to draw the same sphere.
+    const from = this.viewport.rotation
+    if (from.every((angle, i) => Math.abs(wrapDegrees(angle - to[i])) < 1e-9)) return null
+    const q0 = versor(from)
     const q1 = versor(to)
     return (t: number) => {
       // Exact at the end: slerp is numerically excellent but not bit-exact, and
@@ -482,9 +587,9 @@ export class Camera {
     const cam = this.state
 
     if (target.bounds) {
-      return vp.cameraForBounds(target.bounds, {
-        padding: target.padding ?? 24,
-        maxZoom: target.maxZoom ?? this.options.maxZoom,
+      return this.cameraForBounds(target.bounds, {
+        padding: target.padding,
+        maxZoom: target.maxZoom,
       })
     }
 
@@ -517,16 +622,29 @@ export class Camera {
     return null
   }
 
-  private _run(duration: number, step: (t: number) => void): Promise<void> {
+  /**
+   * Run a move frame by frame. Resolves `true` when it reaches t = 1 and `false`
+   * when `stop()` (or the next move, which calls it) ends it first.
+   *
+   * `step` is handed `live`, which turns false once the move has been stopped
+   * or replaced, so a step that tells the host something more than once in a
+   * frame can stop writing when a handler has taken the camera elsewhere.
+   */
+  private _run(
+    duration: number,
+    step: (t: number, live: () => boolean) => void,
+  ): Promise<boolean> {
     this.stop()
+    const generation = this._generation
+    const live = () => this._generation === generation
     // The last line of defence for the moves above: a zero, negative or NaN
     // duration makes `t` NaN or negative forever, which is either a NaN camera
     // or a frame loop and a promise that never end. Land at once instead.
     if (!isPlayable(duration)) {
-      step(1)
-      return Promise.resolve()
+      step(1, live)
+      return Promise.resolve(live())
     }
-    return new Promise<void>((resolve) => {
+    return new Promise<boolean>((resolve) => {
       this._resolve = resolve
       // Wall-clock start is captured from the first frame's timestamp so the
       // animation cannot jump when the tab was backgrounded.
@@ -534,14 +652,19 @@ export class Camera {
       const tick = (now: number) => {
         if (start === null) start = now
         const t = Math.min(1, (now - start) / duration)
-        step(t)
+        step(t, live)
+        // A handler of this frame stopped the move or started another. Its
+        // promise was settled `false` then, and the frame loop and the pending
+        // promise now belong to the move that replaced it, if any, so this loop
+        // must neither schedule another frame nor resolve anything.
+        if (!live()) return
         if (t < 1) {
           this._raf = requestAnimationFrame(tick)
         } else {
           this._raf = null
           const r = this._resolve
           this._resolve = null
-          if (r) r()
+          if (r) r(true)
         }
       }
       this._raf = requestAnimationFrame(tick)
@@ -561,4 +684,23 @@ function clamp(v: number, lo: number, hi: number): number {
 /** The place a rotation puts at the sub-observer point. */
 function invertRotation([lambda, phi]: Rotation): LonLat {
   return [-lambda, -phi]
+}
+
+const RADIANS = Math.PI / 180
+
+/** An angle in degrees folded into (-180, 180], so a difference goes the short way. */
+function wrapDegrees(angle: number): number {
+  const a = (((angle + 180) % 360) + 360) % 360
+  return a === 0 ? 180 : a - 180
+}
+
+/**
+ * Two or three angles as a full rotation, with a gamma left out as 0, which is
+ * what `projection.rotate` reads it as. Null for anything that is not finite
+ * numbers, so a malformed turn is no turn rather than a NaN sphere.
+ */
+function rotationOf(angles: RotateAngles | undefined): Rotation | null {
+  if (!Array.isArray(angles) || angles.length < 2) return null
+  const rotation: Rotation = [angles[0], angles[1], angles[2] ?? 0]
+  return rotation.every((a) => typeof a === 'number' && Number.isFinite(a)) ? rotation : null
 }

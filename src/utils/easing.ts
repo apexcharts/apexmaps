@@ -7,9 +7,15 @@
  * @module utils/easing
  */
 
+import type { EasingName } from '../types'
+
 export type EasingFn = (t: number) => number
 
-export const EASINGS: Record<string, EasingFn> = {
+/**
+ * Checked against `EasingName` rather than annotated with it, so a name added
+ * here without the type, or to the type without an easing, fails to compile.
+ */
+export const EASINGS = {
   linear: (t) => t,
   quadIn: (t) => t * t,
   quadOut: (t) => t * (2 - t),
@@ -29,7 +35,7 @@ export const EASINGS: Record<string, EasingFn> = {
     const p = 0.3
     return Math.pow(2, -10 * t) * Math.sin(((t - p / 4) * (2 * Math.PI)) / p) + 1
   },
-}
+} satisfies Record<EasingName, EasingFn>
 
 /**
  * The motion scale, in milliseconds.
@@ -84,6 +90,17 @@ export function resolveEase(
   fallback = 'cubicInOut',
 ): EasingFn {
   if (typeof ease === 'function') return ease
-  if (typeof ease === 'string' && EASINGS[ease]) return EASINGS[ease]
-  return EASINGS[fallback] ?? EASINGS.linear
+  return easingNamed(ease) ?? easingNamed(fallback) ?? EASINGS.linear
+}
+
+/**
+ * The easing with this name, or undefined. An own-property test rather than a
+ * lookup, because a lookup also finds what every object inherits: `'toString'`
+ * would come back as an easing and write a string into the camera.
+ */
+function easingNamed(name: unknown): EasingFn | undefined {
+  if (typeof name !== 'string' || !Object.prototype.hasOwnProperty.call(EASINGS, name)) {
+    return undefined
+  }
+  return EASINGS[name as EasingName]
 }

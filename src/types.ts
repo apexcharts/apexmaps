@@ -43,6 +43,110 @@ export interface PaddingObject {
 
 export type Padding = number | PaddingObject
 
+/**
+ * `[lambda, phi]` or `[lambda, phi, gamma]` in degrees: the shape of
+ * `geo.projection.rotate`. A gamma left out is 0, as it is there.
+ */
+export type RotateAngles = [number, number] | [number, number, number]
+
+// --- views ------------------------------------------------------------------
+
+/**
+ * How a view change travels: along the zoom-and-pan arc, with a fixed duration
+ * and easing, or not at all.
+ */
+export type ViewTransition = 'fly' | 'ease' | 'jump'
+
+/**
+ * The easings the camera accepts by name. A union rather than a string, so a
+ * spec stays plain JSON and a typo fails to compile instead of falling back to
+ * the default in silence.
+ */
+export type EasingName =
+  | 'linear'
+  | 'quadIn'
+  | 'quadOut'
+  | 'quadInOut'
+  | 'cubicIn'
+  | 'cubicOut'
+  | 'cubicInOut'
+  | 'quartOut'
+  | 'expoOut'
+  | 'circOut'
+  | 'backOut'
+  | 'elasticOut'
+
+/**
+ * An absolute view: what the camera frames and, on a projection that turns, how
+ * the sphere is turned. Exactly one of `fit`, `center` or `rotate` says where.
+ *
+ * Absolute means the same view lands in the same place from wherever the map
+ * is now. Anything a view does not decide is left as it is: a fit on a flat map
+ * with no `rotate` keeps the current rotation, and on a globe a `center` or a
+ * fit keeps the current roll unless `rotate` gives a gamma.
+ */
+export type ViewTarget = ViewFit | ViewCenter | ViewTurn
+
+export interface ViewFit {
+  /**
+   * Frame the level's geometry (`'data'`, as `geo.view.fit` means it), the
+   * whole sphere, a `[west, south, east, north]` box, or the features with these
+   * keys at the level on screen.
+   *
+   * On a globe the fit turns the sphere to face what it frames, so `rotate` only
+   * contributes its gamma. The whole sphere looks the same from every side, so
+   * `'world'` decides no facing and takes `rotate` in full.
+   */
+  fit: 'data' | 'world' | BBox4 | readonly string[]
+  /** Room around what is framed, in pixels. Default 24. */
+  padding?: Padding
+  /** Turn to apply with the fit. */
+  rotate?: RotateAngles
+  center?: never
+  zoom?: never
+}
+
+export interface ViewCenter {
+  /** The place at the middle of the plot. On a globe this turns the sphere. */
+  center: LonLat
+  /**
+   * Camera scale, in `map.zoom` units: 1 is the level's opening fit. Default 1,
+   * never the current scale, so the view is the same from anywhere. Clamped to
+   * `interaction.zoom.min` and `max`.
+   */
+  zoom?: number
+  /** On a globe `center` decides lambda and phi, so only the gamma applies. */
+  rotate?: RotateAngles
+  fit?: never
+  padding?: never
+}
+
+export interface ViewTurn {
+  /** Turn the sphere to exactly this rotation. */
+  rotate: RotateAngles
+  /**
+   * Camera scale about the middle of the plot, from the opening framing, in
+   * `map.zoom` units. Default 1.
+   */
+  zoom?: number
+  fit?: never
+  center?: never
+  padding?: never
+}
+
+/** How `map.setView()` travels to its view. */
+export interface SetViewOptions {
+  /** Default `'fly'`. */
+  transition?: ViewTransition
+  /**
+   * In ms. Unset, a flight takes a duration derived from how far it goes and an
+   * ease takes 400.
+   */
+  duration?: number
+  /** Default `'cubicInOut'`. */
+  ease?: EasingName
+}
+
 // --- geometry and projection ------------------------------------------------
 
 /** Anything accepted as geometry input. */
@@ -89,7 +193,7 @@ export type ProjectionName =
 export interface ProjectionSpec {
   name?: ProjectionName
   /** `[lambda, phi]` or `[lambda, phi, gamma]` in degrees. */
-  rotate?: [number, number] | [number, number, number]
+  rotate?: RotateAngles
   center?: LonLat
   /** Standard parallels, for conic projections. */
   parallels?: [number, number]
@@ -1358,6 +1462,28 @@ export interface LocaleOptions {
     /** `{level}` when the map does not name its level. Default `'areas'`. */
     areas?: string
   }
+  /** What the map says about the story scene it is showing, and the story's controls. */
+  story?: {
+    /**
+     * A scene with no label, in the announcement, the description and the
+     * name of its dot. Default `'Scene {index} of {count}'`.
+     */
+    scene?: string
+    /** A labelled scene. Default `'Scene {index} of {count}: {label}'`. */
+    sceneLabelled?: string
+    /** Accessible name of the controls. Default `'Story'`. */
+    group?: string
+    /** Default `'Previous scene'`. */
+    previous?: string
+    /** Default `'Next scene'`. */
+    next?: string
+    /** Default `'Play story'`. */
+    play?: string
+    /** Default `'Pause story'`. */
+    pause?: string
+    /** The counter that stands in for the dots in a long story. Default `'{index} / {count}'`. */
+    counter?: string
+  }
 }
 
 export interface ResponsiveRule {
@@ -1545,6 +1671,192 @@ export interface ApexMapsOptions {
   link?: { group?: string; filter?: 'bidirectional' | 'emit' | 'receive' }
   debug?: { enabled?: boolean | 'auto'; joinDiagnostics?: boolean }
   responsive?: ResponsiveRule[]
+  /**
+   * A sequence of map states the reader steps through. See {@link StoryOptions}.
+   * `null` or `undefined` through `updateOptions` removes the story.
+   *
+   * Licensed feature: works without a key for evaluation, with a watermark.
+   */
+  story?: StoryOptions | null
+}
+
+// --- story ------------------------------------------------------------------
+
+/**
+ * One state of a story.
+ *
+ * The state fields (`view`, `drillPath`, `layout`, `series`, `selection`,
+ * `annotations`) are absolute. One a scene leaves out keeps the previous
+ * scene's value, and `null` returns to what the options alone describe, so a
+ * scene lands on the same map however the reader reached it. Two fields
+ * start afresh on a new level rather than carrying over from the last one:
+ * `view` (a zoom means nothing under another level's fit) and `selection`
+ * (the keys belong to the level that was left).
+ *
+ * The other fields describe arriving at the scene, not its state, and are
+ * never inherited.
+ *
+ * Provisional in 1.x: the scene schema may still change in a minor release.
+ */
+export interface StoryScene {
+  /** Stable name for `goTo()`, events and deep links. Required, and unique within the story. */
+  id: string
+  /** Short name, read in the scene announcement. Not inherited. */
+  label?: string
+  /** Read after the map's own description while this scene is current. Not inherited. */
+  description?: string
+  /** Where the map looks. `null` is the level's opening view and rotation. */
+  view?: ViewTarget | null
+  /**
+   * The drill trail, by key from the top level, as `map.drillPath.map((l) => l.key)`
+   * reads. `[]` and `null` are the top level.
+   */
+  drillPath?: readonly string[] | null
+  /**
+   * How the top level is drawn: any value `geo.layout` takes, `'none'` for real
+   * boundaries whatever `geo.layout` says, or `null` for whatever it says.
+   */
+  layout?: NonNullable<GeoOptions['layout']> | 'none' | null
+  /** The series drawn in this scene, replacing `series` whole. `null` is `series` again. */
+  series?: readonly Series[] | null
+  /** Selected keys; everything else dims. `[]` and `null` clear the selection. */
+  selection?: readonly string[] | null
+  /**
+   * Ids of the annotations shown. An annotation whose `id` any scene names
+   * belongs to the story and shows only in the scenes that name it; every
+   * other annotation always shows. `[]` and `null` hide the story's own.
+   */
+  annotations?: readonly string[] | null
+  /** How the map travels into this scene. Not inherited. Default `story.transition`, then `'fly'`. */
+  transition?: ViewTransition
+  /** The view move's duration, in ms. Not inherited. Default `story.duration`. */
+  duration?: number
+  /** The view move's easing. Not inherited. Default `story.ease`. */
+  ease?: EasingName
+  /** While playing: how long the scene holds once it has landed, in ms. Default `autoplay.dwell`. */
+  dwell?: number
+}
+
+/**
+ * Steps on the page that drive the story as the reader scrolls. A step becomes
+ * current once its top crosses the line, and the map shows its scene; skipped
+ * steps ask for nothing, and the map always lands on the scene of the step at
+ * the line, however fast the scroll.
+ *
+ * In a scroll story, wheel zoom, drag to pan, drag to turn a globe and the zoom
+ * buttons default off, so the page keeps scrolling over the pinned map. Pinch
+ * and the keyboard zoom keys stay on. Set any of them in `interaction` to keep it.
+ */
+export interface StoryScrollOptions {
+  /**
+   * Selector for the step elements, looked up in the container, else in the
+   * map's own document or shadow root, else (for a map in a shadow root) in the
+   * document. Step n drives scene n, unless steps carry `data-scene="id"`.
+   * Steps added or removed later are found on their own.
+   */
+  steps: string
+  /** Where a step becomes current: a fraction of the scroller's height from the top, or `'120px'`. Default 0.5. */
+  line?: number | `${number}px`
+  /** The element that scrolls. `'auto'` finds it from the first step, `'page'` is the document. Default `'auto'`. */
+  container?: 'auto' | 'page' | string
+}
+
+export type StoryControlsPosition = 'top' | 'bottom' | ZoomControlsPosition
+
+/**
+ * Previous, next and play buttons on the map, with a dot per scene or a
+ * counter. One tab stop; the arrow keys, Home and End move through the scenes
+ * inside it. Drawn in HTML over the plot, so they never appear in an export.
+ */
+export interface StoryControlsOptions {
+  /** `'auto'` shows them unless the story is scroll driven, and always while it autoplays. Default `'auto'`. */
+  show?: boolean | 'auto'
+  /** Default `'bottom'`, centred and clear of the attribution. */
+  position?: StoryControlsPosition
+  /** One dot per scene, or a `2 / 7` counter. Default dots up to 12 scenes, then the counter. */
+  indicator?: 'dots' | 'counter' | 'none'
+  /** A play and pause button. Default: on when autoplay is configured. */
+  play?: boolean
+}
+
+/**
+ * Playback that starts on its own once the opening scene lands. Each scene
+ * holds for its dwell after landing, then the next follows. A pointer over the
+ * map or a hidden tab holds it; keyboard focus in the map or `pause()` stops it
+ * until the reader plays again. Under reduced motion it does not start on its
+ * own, and the play button starts it.
+ */
+export interface StoryAutoplayOptions {
+  /** On whenever the object is present; only `false` opts out. Default true. */
+  enabled?: boolean
+  /** How long each scene holds once it has landed, in ms. Default 6000. */
+  dwell?: number
+}
+
+interface StoryCommon {
+  /** The scenes, in reading order. A story with none is off. */
+  scenes?: readonly StoryScene[]
+  /** The scene to open on, by id or index. A deep link wins. Default 0. */
+  initial?: string | number
+  /** Previous, next and play buttons on the map. `true` or `false` sets `show`. */
+  controls?: boolean | StoryControlsOptions
+  /**
+   * Keep the current scene in the URL, with `replaceState`, so a link opens on
+   * it. `true` uses `?scene=`; a string names the parameter. Default false.
+   */
+  deepLink?: boolean | string
+  /** Default transition for every scene. Default `'fly'`. */
+  transition?: ViewTransition
+  /** Default view-move duration for every scene, in ms. */
+  duration?: number
+  /** Default easing for every scene. */
+  ease?: EasingName
+}
+
+/**
+ * A sequence of map states the reader steps through: by scrolling past steps
+ * on the page, with the controls, with PageUp and PageDown on the focused map,
+ * by playback, or through `map.story` (`goTo()`, `next()`, `prev()`, `play()`
+ * and `pause()`). Whatever the route, and however often a newer request cuts
+ * an older one short, the map lands exactly on the scene last asked for.
+ *
+ * Scroll and autoplay are exclusive.
+ *
+ * Provisional in 1.x: the scene schema may still change in a minor release.
+ *
+ * Licensed feature: works without a key for evaluation, with a watermark.
+ */
+export type StoryOptions = StoryCommon &
+  (
+    | {
+        /** The page's scroll drives the story. `'.step'` is short for `{ steps: '.step' }`. */
+        scroll: string | StoryScrollOptions
+        autoplay?: false
+        loop?: false
+      }
+    | {
+        scroll?: undefined
+        /**
+         * Play through the scenes on their own. `true` plays at the default
+         * dwell. With `enabled: false`, `dwell` still times `map.story.play()`.
+         */
+        autoplay?: boolean | StoryAutoplayOptions
+        /** `next()` after the last scene goes to the first, and playback keeps going. Default false. */
+        loop?: boolean
+      }
+  )
+
+/** What set a scene change off, named after the option or call that caused it. */
+export type SceneTrigger =
+  'start' | 'scroll' | 'controls' | 'keyboard' | 'autoplay' | 'deepLink' | 'api' | 'options'
+
+/** The scene an event is about. */
+export interface ScenePayload {
+  id: string
+  index: number
+  label?: string
+  trigger: SceneTrigger
+  instance: unknown
 }
 
 /** The options tree after defaults are merged in: same shape, nothing optional. */
@@ -1604,6 +1916,31 @@ export interface ApexMapsEventMap {
    * stays in step with it.
    */
   viewChange: ViewChangePayload
+  /**
+   * A new scene is the target. Fires as the change starts, before anything
+   * moves. Followed by exactly one `sceneChangeEnd` for the same scene, or by
+   * another `sceneChange` that replaced it.
+   */
+  sceneChange: ScenePayload & { previousId: string | null; previousIndex: number | null }
+  /**
+   * The map has landed on the scene. `exact` is false when the reader took the
+   * view mid-move. Never fires for a scene a newer one replaced.
+   */
+  sceneChangeEnd: ScenePayload & { exact: boolean }
+  /**
+   * Story playback started or stopped. `reason` says what did it: `'start'`
+   * when it starts on its own, `'api'` for `play()` and `pause()`, `'controls'`
+   * for the play button, `'interaction'` for a pointer over the map (which
+   * holds it while it stays) or keyboard focus in it (which stops it),
+   * `'hidden'` for a hidden tab or a map scrolled out of view (both hold it),
+   * `'end'` at the last scene, and `'reducedMotion'` when the reader asks for
+   * less motion mid-play.
+   */
+  autoplayChange: {
+    playing: boolean
+    reason: 'start' | 'api' | 'controls' | 'interaction' | 'end' | 'hidden' | 'reducedMotion'
+    instance: unknown
+  }
 }
 
 export interface ViewChangePayload {
@@ -1622,6 +1959,11 @@ export interface ViewChangePayload {
   zoom: number | null
   /** Camera scale, as in the `zoom` event. */
   k: number
+  /**
+   * The projection's rotation, `[lambda, phi, gamma]` in degrees, as the
+   * `rotate` event carries it. `[0, 0, 0]` on a projection that cannot turn.
+   */
+  rotate: [number, number, number]
 }
 
 export type ApexMapsEventName = keyof ApexMapsEventMap

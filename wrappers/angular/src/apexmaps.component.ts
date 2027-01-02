@@ -121,6 +121,9 @@ export class ApexMapsComponent {
    * the view follows, since signal writes schedule change detection on their own.
    */
   readonly viewChange = output<ApexMapsEventMap['viewChange']>()
+  readonly sceneChange = output<ApexMapsEventMap['sceneChange']>()
+  readonly sceneChangeEnd = output<ApexMapsEventMap['sceneChangeEnd']>()
+  readonly autoplayChange = output<ApexMapsEventMap['autoplayChange']>()
 
   /**
    * The live instance, for the imperative API (`drillTo`, `exportPNG`,
@@ -175,6 +178,9 @@ export class ApexMapsComponent {
         rotate: this.rotate,
         rotateEnd: this.rotateEnd,
         viewChange: this.viewChange,
+        sceneChange: this.sceneChange,
+        sceneChangeEnd: this.sceneChangeEnd,
+        autoplayChange: this.autoplayChange,
       }
       for (const event of Object.keys(outputs) as ApexMapsEventName[]) {
         if (event === 'viewChange') {

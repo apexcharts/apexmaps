@@ -91,6 +91,12 @@ export class LevelGhost {
 
     if (svg && cloneSvg) {
       const clone = svg.cloneNode(true) as SVGSVGElement
+      // An annotation a story scene is fading out is held at opacity 0 by a class
+      // the copy is about to give up, which would bring it back at full strength
+      // for the length of the fade. It was on its way out, so it stays out.
+      for (const leaving of Array.from(clone.querySelectorAll('.apexmaps-annotation--exiting'))) {
+        leaving.remove()
+      }
       anonymize(clone)
       // The original is the map's one tab stop and carries the a11y tree; a
       // second focusable copy of it would put a stop in the order that vanishes

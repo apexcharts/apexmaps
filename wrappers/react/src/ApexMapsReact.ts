@@ -47,6 +47,9 @@ const EVENT_PROPS: { [K in ApexMapsEventName]: `on${Capitalize<K>}` } = {
   rotate: 'onRotate',
   rotateEnd: 'onRotateEnd',
   viewChange: 'onViewChange',
+  sceneChange: 'onSceneChange',
+  sceneChangeEnd: 'onSceneChangeEnd',
+  autoplayChange: 'onAutoplayChange',
 }
 
 const EVENT_PROP_NAMES: ReadonlySet<string> = new Set(Object.values(EVENT_PROPS))

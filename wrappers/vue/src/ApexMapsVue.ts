@@ -48,6 +48,9 @@ const EVENTS = [
   'rotate',
   'rotateEnd',
   'viewChange',
+  'sceneChange',
+  'sceneChangeEnd',
+  'autoplayChange',
 ] as const satisfies readonly ApexMapsEventName[]
 
 /**

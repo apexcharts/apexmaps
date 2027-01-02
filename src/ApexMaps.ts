@@ -22,7 +22,16 @@ import { geoGraticule } from 'd3-geo'
 
 import css from './ApexMaps.css'
 import { BaseChart } from './core/BaseChart'
-import { buildConfig, applyResponsive, merge, mergeOptions, passedOption } from './core/Config'
+import {
+  buildConfig,
+  applyResponsive,
+  applySceneOverlay,
+  hasScenes,
+  merge,
+  mergeOptions,
+  passedOption,
+} from './core/Config'
+import type { SceneOverlay } from './core/Config'
 import { resolveTheme, THEME_DEFAULTS } from './core/Theme'
 import type { MapTheme } from './core/Theme'
 import { A11y } from './core/A11y'
@@ -51,6 +60,7 @@ import type { LayoutPack } from './geo/HexLayout'
 import { normalizeGeo } from './geo/GeoData'
 import { Viewport } from './geo/Viewport'
 import { Camera } from './geo/Camera'
+import type { CameraTarget } from './geo/Camera'
 import type { Rotation } from './geo/Versor'
 import { registerProjection, listProjections, isCustomProjection } from './geo/Projections'
 import type { ProjectionFactory } from './geo/Projections'
@@ -84,7 +94,7 @@ import type { LegendSection } from './components/Legend'
 import { Tooltip } from './components/Tooltip'
 import { Labels, labelAnchor } from './components/Labels'
 import type { LabelCandidate } from './components/Labels'
-import { Annotations } from './components/Annotations'
+import { Annotations, type AnnotationFilter } from './components/Annotations'
 import { Breadcrumb } from './components/Breadcrumb'
 import type { Crumb } from './components/Breadcrumb'
 import { ZoomControls } from './components/ZoomControls'
@@ -134,13 +144,26 @@ import type {
   ResolvedOptions,
   ScreenPoint,
   Series,
+  SetViewOptions,
   StrokeOptions,
   WorldBounds,
   WorldPoint,
   ViewChangePayload,
+  ViewTarget,
+  ViewTransition,
   ZoomControlsOptions,
 } from './types'
 import { RELEASE } from './release.generated'
+import { Story } from './story/Story'
+import type { CameraPlan, StoryHost } from './story/Story'
+import { resolveStory } from './story/resolve'
+import type { SceneState, StoryResolution } from './story/resolve'
+import { ScrollDriver } from './story/ScrollDriver'
+import { Autoplay } from './story/Autoplay'
+import { DeepLink } from './story/DeepLink'
+import { StoryControls } from './components/StoryControls'
+import type { StoryControlsState } from './components/StoryControls'
+import type { SceneTrigger } from './types'
 
 /** Written with `RELEASE` by `npm version` (scripts/write-release.mjs), never by hand. */
 const VERSION: string = RELEASE.version
@@ -175,6 +198,34 @@ const LEVEL_REVEAL_SPREAD = 180
  * arrives is a visible reflow on every load.
  */
 const DEFAULT_LEGEND_WIDTH = 180
+
+/** What the story resolver is told about a map with no story, which it never reads. */
+const NO_STORY_BASE = {
+  layout: null,
+  annotationIds: new Set<string>(),
+  generatedIds: new Set<string>(),
+  drilldown: false,
+  layoutAvailable: () => false,
+}
+
+/** The longest a story's entrance waits for its opening scene to land, in ms. */
+const STORY_ENTRANCE_HOLD = 1500
+
+/**
+ * What drives a story besides `map.story`, built from its resolved options.
+ * `key` is those options as JSON, so the set is only rebuilt when they change.
+ */
+interface StoryDriverSet {
+  key: string
+  /** The resolution the steps were last bound against. */
+  resolution: StoryResolution
+  scroll: ScrollDriver | null
+  autoplay: Autoplay | null
+  deepLink: DeepLink | null
+  controls: StoryControls | null
+  /** What the drivers found wrong on the page, kept across the resets of `warnings`. */
+  warnings: string[]
+}
 
 /** A CSS length relative to the window: `vw`, `vh`, `vi`, `vb`, `vmin`, `vmax`, and `svh` and the like. */
 const VIEWPORT_UNIT = /[\dsld]v(?:w|h|i|b|min|max)\b/i
@@ -261,6 +312,33 @@ interface DrillFrame {
   camera: CameraState
   /** Key of the feature that was clicked to leave this level. */
   key: string
+}
+
+/**
+ * How a drill or a climb runs. A click takes every default; a story scene
+ * takes others, so that a route through several levels shows only where it
+ * ends up and the scene's own announcement is the only one.
+ */
+interface LevelChangeOptions {
+  /**
+   * `'cut'` swaps the level at once: no framing flight, no fading copy, no
+   * ripple, and the new level lands on its own fit. `'full'`, the default,
+   * animates as the drilldown options and the reader's motion setting say.
+   */
+  motion?: 'cut' | 'full'
+  /**
+   * Ease the camera onto the new level's fit before resolving. False resolves
+   * as soon as the level is on screen and leaves the camera where the handoff
+   * put it, for the caller's own move to carry on from. Default true.
+   */
+  settle?: boolean
+  /** Announce the new level to assistive technology. Default true. */
+  announce?: boolean
+}
+
+/** Two drill trails name the same levels. */
+function sameKeys(a: readonly string[], b: readonly string[]): boolean {
+  return a.length === b.length && a.every((key, i) => key === b[i])
 }
 
 interface GlobalScope {
@@ -447,6 +525,76 @@ class ApexMaps extends BaseChart {
   private _reveal: LevelReveal | null = null
   /** Regions in flight between two representations of the same set. */
   private _morph: LayoutMorph | null = null
+  /**
+   * Which level change is the current one. Each drill and climb takes the next
+   * number, and `_abortLevelChange` takes one too, so a change whose number is
+   * no longer this one has been superseded. It then commits nothing further,
+   * and leaves the lock, the ghost and the camera to whoever replaced it.
+   * `_geoLoad` cannot stand in for this: an abort loads no geometry, and a
+   * change that loads none (a climb) never takes a load token at all.
+   */
+  private _levelChange = 0
+  /** The level change in flight: the trail it is heading to, and its promise. */
+  private _levelInFlight: { keys: readonly string[]; done: Promise<boolean> } | null = null
+  /**
+   * The `drillup` a climb still owes, while it eases. An abort emits it at
+   * once, so the event lands before anything the abort makes way for, rather
+   * than whenever the stopped ease gets round to resolving.
+   */
+  private _pendingClimb: (() => void) | null = null
+  /** Releases a ghost left fading by a level change that did not settle. */
+  private _ghostTimer: ReturnType<typeof setTimeout> | null = null
+  /** Which `_drillToPath` call is the current one; see `_levelChange`. */
+  private _pathToken = 0
+  /** The absolute drill in flight: the trail it is heading to, and its promise. */
+  private _pathRun: { keys: readonly string[]; done: Promise<string[]> } | null = null
+  /** The scene layout change in flight: the layout it asks for, and its promise. */
+  private _layoutRun: { layout: string | null; done: Promise<boolean> } | null = null
+  /** Which `_setLayout` call is the current one; see `_levelChange`. */
+  private _layoutToken = 0
+  /**
+   * Scene state laid over the config (see `SceneOverlay`). Null while no story
+   * owns the map, which is also how `toSpec` tells that the level on screen
+   * is a scene's doing rather than the page's.
+   */
+  private _sceneOverlay: SceneOverlay | null = null
+  /**
+   * Which story-owned annotations a scene shows (see `AnnotationFilter`). Null
+   * while no story owns any. Kept on the map rather than on the component,
+   * because the component is rebuilt with every viewport (a level change, a
+   * resize, a projection change) and the scene's choice has to outlive that.
+   */
+  private _annotationFilter: AnnotationFilter | null = null
+  /**
+   * The config without the scene overlay: what the page's own options resolve
+   * to, responsive rules included. Kept beside `config` by `_resolveConfig`,
+   * and what `toSpec` serialises.
+   */
+  private _baseConfig: ResolvedOptions
+  /**
+   * The story controller, or null when the options configure no scenes. Built
+   * with the map, so a `goTo` before the first render picks the scene that
+   * render opens on.
+   */
+  story: Story | null = null
+  /** The last resolution of the `story` option, and what it was resolved from. */
+  private _storyCache: { key: string; resolution: StoryResolution } | null = null
+  /** The story's scroll driver, playback rules, deep link and controls. */
+  private _storyDrivers: StoryDriverSet | null = null
+  /** Whether the URL has been read for the opening scene: once per map, at its first render. */
+  private _deepLinkRead = false
+  /** Whether the gestures were last attached for a scroll story, which turns some off. */
+  private _gesturesForScroll = false
+  /** What the map says about the scene on screen, ahead of its own description. */
+  private _sceneText: { text: string; description?: string } | null = null
+  /**
+   * The scene series drawn last, or null for the configured ones. Kept apart
+   * from the overlay, because a level change cut short leaves the overlay set
+   * and the series it names undrawn, and the next scene has to know.
+   */
+  private _seriesDrawn: readonly Series[] | null = null
+  /** The annotations' notes this map last listed among its warnings. */
+  private _annotationNotes: readonly string[] = []
 
   private readonly _onMarkPointerOver: (event: Event) => void
   private readonly _onMarkPointerMove: (event: Event) => void
@@ -489,7 +637,7 @@ class ApexMaps extends BaseChart {
 
     this.element = element
     this.userOptions = options ?? {}
-    this.config = buildConfig(this.userOptions)
+    this.config = this._baseConfig = buildConfig(this.userOptions)
 
     this._onMarkPointerOver = this._handleMarkPointerOver.bind(this)
     this._onMarkPointerMove = this._handleMarkPointerMove.bind(this)
@@ -500,6 +648,9 @@ class ApexMaps extends BaseChart {
     this._onSurfacePointerLeave = this._handleSurfacePointerLeave.bind(this)
     this._onSurfaceClick = this._handleSurfaceClick.bind(this)
     this._onTouchPointer = this._handleTouchPointer.bind(this)
+
+    const stories = this._storyResolution()
+    if (stories.states.length) this.story = new Story(this._storyHost(), stories)
 
     // No `group` is recorded here on purpose: link groups are read from each
     // peer's live config at broadcast time, so one set through `updateOptions`
@@ -584,6 +735,7 @@ class ApexMaps extends BaseChart {
     this._buildSeries()
     this._draw()
     this._fitDrawnLegend()
+    this._configureStory()
     this._entrance()
     this._attachInteraction()
     this._observeResize()
@@ -597,6 +749,12 @@ class ApexMaps extends BaseChart {
     this.rendered = true
     this.emit('rendered', { instance: this })
     this._emitViewChange()
+    // Last, so the opening scene follows `rendered` and lands on a map that is
+    // fully built. It lands as a cut, before the first paint unless it has a
+    // level to load. The drivers attach first, because the page can choose the
+    // opening scene: a deep link, or where a scroll story's page already is.
+    const open = this._attachStoryDrivers()
+    this.story?.start(open ?? undefined)
     return this
   }
 
@@ -635,7 +793,15 @@ class ApexMaps extends BaseChart {
    */
   private _mapSource(): MapSource {
     const { map, layout } = this.config.geo
-    if (!layout || typeof map !== 'string') return map as MapSource
+    return this._sourceFor(map as MapSource, layout)
+  }
+
+  /**
+   * `map` drawn in `layout`: the one place a layout turns into geometry, which
+   * `geo.layout` and a story scene's `layout` both go through.
+   */
+  private _sourceFor(map: MapSource, layout: string | null | undefined): MapSource {
+    if (!layout || typeof map !== 'string') return map
 
     const id = layoutIdFor(map, layout)
     if (id) return id
@@ -763,12 +929,16 @@ class ApexMaps extends BaseChart {
    * map has not been laid out at yet. An update that changes the size relayouts,
    * and that measures.
    *
+   * A story scene's overlay goes on last, and the config without it is kept as
+   * `_baseConfig`, so every caller of this refreshes both.
+   *
    * @param remeasure Match against the container as it is now.
    */
   private _resolveConfig(remeasure = false): ResolvedOptions {
     const base = buildConfig(this.userOptions)
     if (remeasure) this._matchedWidth = this._breakpointWidth(base)
-    return applyResponsive(base, this._matchedWidth)
+    this._baseConfig = applyResponsive(base, this._matchedWidth)
+    return applySceneOverlay(this._baseConfig, this._sceneOverlay)
   }
 
   /**
@@ -1064,6 +1234,8 @@ class ApexMaps extends BaseChart {
       renderer: this.renderer,
       viewport: this.viewport,
       options: this.config.annotations,
+      filter: this._annotationFilter,
+      fadeMs: () => this._markAnimationMs(),
       access: {
         // The same anchors labels use, so an annotation and the label for the
         // feature it points at agree about where that feature is.
@@ -1190,6 +1362,7 @@ class ApexMaps extends BaseChart {
     // hover needs nothing: the pointer is still over an element, and leaving it
     // says so.
     if (this._touchHover) this._clearHover()
+    this._seriesDrawn = this._sceneOverlay?.series ?? null
     // Series ids are positional, so dropping a series shifts the next one into
     // its id. Tracking the kind too means a bubble replaced by an arc under the
     // same id has its stale marks cleared rather than left orphaned on screen.
@@ -1573,7 +1746,12 @@ class ApexMaps extends BaseChart {
       // In the colour scope `_draw` opens, so the theme's tokens resolve here.
       this.labels.setTheme(this._isDark())
     }
-    if (this.annotations) this.annotations.options = this.config.annotations
+    if (this.annotations) {
+      this.annotations.options = this.config.annotations
+      // The same filter the component already has, unless it missed a change,
+      // in which case it lands as a cut: a redraw is no moment to start a fade.
+      this.annotations.setFilter(this._annotationFilter, { animate: false })
+    }
     if (this.legend) {
       this.legend.options = this.config.legend
       this.legend.sizeLabel = this._text.sizeLegend
@@ -1585,7 +1763,56 @@ class ApexMaps extends BaseChart {
     if (!this.annotations) return
     this.annotations.resolve()
     this.annotations.layout()
-    this.warnings.push(...this.annotations.warnings)
+    this._noteAnnotations()
+  }
+
+  /**
+   * List the annotations' notes among the map's warnings, in place of the ones
+   * listed last time. A globe redraws its overlay on every turning frame, and
+   * pushing the same notes each time piled up a copy per frame, which a scene
+   * hiding the annotation then could not clear.
+   */
+  private _noteAnnotations(): void {
+    const next = this.annotations?.warnings ?? []
+    const previous = this._annotationNotes
+    const listed = previous.every((note) => this.warnings.includes(note))
+    if (listed && sameKeys(previous, next)) return
+    for (const note of previous) {
+      for (let at = this.warnings.indexOf(note); at >= 0; at = this.warnings.indexOf(note)) {
+        this.warnings.splice(at, 1)
+      }
+    }
+    this.warnings.push(...next)
+    this._annotationNotes = [...next]
+  }
+
+  /**
+   * Show the story-owned annotations a scene names and hide the rest, fading
+   * between the two (see `components/Annotations`).
+   *
+   * Nothing else is redrawn: the annotations re-resolve, since a hidden one was
+   * never resolved, and the labels re-lay out against the space they now
+   * reserve. The annotations' own notes are swapped for the new ones, so a
+   * hidden annotation stops reporting that it matches nothing and a shown one
+   * starts.
+   *
+   * @param filter Null when no story owns any annotation, which shows them all.
+   * @param animate False for a cut, with no fade in or out.
+   */
+  private _setAnnotationFilter(
+    filter: AnnotationFilter | null,
+    { animate = true }: { animate?: boolean } = {},
+  ): void {
+    this._annotationFilter = filter
+    const annotations = this.annotations
+    if (!annotations) return
+    annotations.setFilter(filter, { animate })
+    if (!this.geo || !this.renderer) return
+
+    annotations.resolve()
+    annotations.layout()
+    this._noteAnnotations()
+    this.labels?.layout(annotations.reserved)
   }
 
   private _drawLabels(): void {
@@ -1772,7 +1999,7 @@ class ApexMaps extends BaseChart {
     const itemSeries = this.series.filter(isItemSeries)
     const itemData = this.series.some((s) => s.kind === 'features') ? undefined : itemSeries[0]
 
-    const description =
+    let description =
       this.config.a11y.description === 'auto'
         ? itemData
           ? this._describeItemSeries(itemData)
@@ -1792,6 +2019,16 @@ class ApexMaps extends BaseChart {
         : (this.config.a11y.description ?? '')
 
     const label = this.config.a11y.label ?? description.split('.')[0]
+    // The scene goes first and the map's own description follows, so the map
+    // never describes a scene the reader has left. The name stays the map's.
+    const scene = this._sceneText
+    if (scene) {
+      const prefix = [scene.text, scene.description]
+        .filter((part): part is string => !!part)
+        .map((part) => (/[.!?]$/.test(part) ? part : `${part}.`))
+        .join(' ')
+      description = description ? `${prefix} ${description}` : prefix
+    }
 
     if (!this._a11yMounted) {
       this.a11y.mount(this.renderer.root, { label, description })
@@ -1871,14 +2108,34 @@ class ApexMaps extends BaseChart {
    * global defaults and cannot say whether the caller asked for them.
    */
   private _interactionOptions(): InteractionOptions {
-    const configured = this.config.interaction
-    if (!this.mapMeta?.fixed) return configured
+    let options = this.config.interaction
     const asked = this.userOptions.interaction ?? {}
-    return {
-      ...configured,
-      zoom: { ...configured.zoom, enabled: asked.zoom?.enabled ?? false },
-      pan: { ...configured.pan, enabled: asked.pan?.enabled ?? false },
+    if (this.mapMeta?.fixed) {
+      options = {
+        ...options,
+        zoom: { ...options.zoom, enabled: asked.zoom?.enabled ?? false },
+        pan: { ...options.pan, enabled: asked.pan?.enabled ?? false },
+      }
     }
+    // A scroll story pins the map while the page scrolls past it. The wheel,
+    // a drag and a globe spin would each take the scroll for the map, and with
+    // a drag claimed a phone reader cannot scroll past a full-height map at
+    // all, so all three default off there. Pinch and the keyboard keys stay,
+    // and `touch-action` then leaves the page its scroll.
+    if (this._scrollStory()) {
+      options = {
+        ...options,
+        zoom: { ...options.zoom, wheel: asked.zoom?.wheel ?? false },
+        pan: { ...options.pan, enabled: asked.pan?.enabled ?? false },
+        rotate: { ...options.rotate, enabled: asked.rotate?.enabled ?? false },
+      }
+    }
+    return options
+  }
+
+  /** Whether the page's scroll drives the story. */
+  private _scrollStory(): boolean {
+    return this._storyResolution().drivers.scroll !== null
   }
 
   private _attachInteraction(): void {
@@ -1921,6 +2178,7 @@ class ApexMaps extends BaseChart {
     })
     this.zoomPan.attach()
     this._applyTouchAction()
+    this._gesturesForScroll = this._scrollStory()
 
     // Rebuilt from the same live config, so `zoom.enabled: false` set later takes
     // the buttons with it: leaving controls on a map that no longer zooms would be
@@ -1957,6 +2215,11 @@ class ApexMaps extends BaseChart {
   private _zoomControlsOptions(): ZoomControlsOptions {
     const zoom = this._interactionOptions().zoom ?? {}
     if (zoom.enabled === false || zoom.controls === false) return { show: false }
+    // Off in a scroll story unless asked for: there the page's scroll moves
+    // the map on, and zoom buttons invite the reader to leave the story's view.
+    if (this._scrollStory() && this.userOptions.interaction?.zoom?.controls === undefined) {
+      return { show: false }
+    }
     if (zoom.controls === true || zoom.controls == null) return { show: true }
     return zoom.controls
   }
@@ -2461,6 +2724,7 @@ class ApexMaps extends BaseChart {
   }
 
   private _handleKeyDown(event: KeyboardEvent): void {
+    if (this._handleStoryKey(event)) return
     if (this._handleZoomKey(event)) return
     if (event.key !== 'Escape') return
 
@@ -2479,6 +2743,42 @@ class ApexMaps extends BaseChart {
     event.stopPropagation()
     event.preventDefault()
     void this.drillUp()
+  }
+
+  /**
+   * PageDown and PageUp step a story on, and back.
+   *
+   * Only in a story the reader steps through: in a scroll story the page owns
+   * those keys, and taking them would stop the reader scrolling the narrative.
+   * Only with focus on the map surface or the story's controls, the same test
+   * the zoom keys use, so a PageDown in a host's own input inside the
+   * container scrolls that input. There is no key on the document: two maps on
+   * one page must never both answer it. At an end of a story that does not
+   * loop there is nowhere to go, and the key is left to the page.
+   *
+   * @returns Whether the key was consumed.
+   */
+  private _handleStoryKey(event: KeyboardEvent): boolean {
+    const story = this.story
+    if (!story || this._scrollStory()) return false
+    if (event.key !== 'PageDown' && event.key !== 'PageUp') return false
+    if (event.metaKey || event.ctrlKey || event.altKey || event.shiftKey) return false
+    const target = event.target as Element | null
+    const onSurface =
+      target === this.renderer?.root ||
+      target === this.plot ||
+      (target instanceof Element && target.closest('.apexmaps-story') !== null)
+    if (!onSurface) return false
+    const step = event.key === 'PageDown' ? 1 : -1
+    let index = story.index + step
+    if (index < 0 || index >= story.count) {
+      if (!story.loop) return false
+      index = (index + story.count) % story.count
+    }
+    event.preventDefault()
+    event.stopPropagation()
+    void story.request(index, 'keyboard')
+    return true
   }
 
   /**
@@ -2574,11 +2874,33 @@ class ApexMaps extends BaseChart {
    * Synchronous work, awaited only for the camera move: the geometry for each
    * level above is still held, so going back never refetches or re-ingests.
    */
-  async drillUp(levels = 1): Promise<boolean> {
-    if (this._destroyed || this._drilling || !this._drillStack.length) return false
-    const steps = Math.min(Math.max(1, Math.floor(levels) || 1), this._drillStack.length)
+  drillUp(levels = 1): Promise<boolean> {
+    return this._climb(levels)
+  }
 
+  /** `drillUp`, with the level-change options a story passes. */
+  private _climb(levels: number, change: LevelChangeOptions = {}): Promise<boolean> {
+    if (this._destroyed || this._drilling || !this._drillStack.length) {
+      return Promise.resolve(false)
+    }
+    const steps = Math.min(Math.max(1, Math.floor(levels) || 1), this._drillStack.length)
     this._drilling = true
+    const level = ++this._levelChange
+    const keys = this._drillKeys().slice(0, this._drillStack.length - steps)
+    const done = this._climbBody(steps, change, level)
+    // A climb with nothing to ease is over already, and must not be left
+    // looking as if it were still on its way.
+    if (level === this._levelChange && this._drilling) this._levelInFlight = { keys, done }
+    return done
+  }
+
+  private async _climbBody(
+    steps: number,
+    { motion = 'full', settle = true, announce = true }: LevelChangeOptions,
+    level: number,
+  ): Promise<boolean> {
+    // A fading copy another change left behind shows a level two swaps ago.
+    this._releaseLevel()
     try {
       let frame = this._drillStack.pop() as DrillFrame
       for (let i = 1; i < steps; i++) {
@@ -2587,7 +2909,7 @@ class ApexMaps extends BaseChart {
       }
       this.drillPath.pop()
 
-      const animate = this._animateLevels()
+      const animate = motion !== 'cut' && this._animateLevels()
       const cameFrom = frame.key
 
       // The rect the level being left occupies right now, measured before its
@@ -2624,28 +2946,38 @@ class ApexMaps extends BaseChart {
       this._renderBreadcrumb()
       this._reportDiagnostics()
 
+      // Taken now, while this is the level on screen: by the time a stopped ease
+      // resolves, something newer may have moved the map on.
+      const payload = { to: this.mapId, depth: this._drillStack.length, instance: this }
       if (animate && this.camera) {
         this._ghost?.fade(LEVEL_TRANSITION)
-        await this.camera.easeTo({
-          ...frame.camera,
-          duration: LEVEL_TRANSITION,
-          ease: 'cubicOut',
-        })
-        // The map can be torn down while the camera eases; announcing or
-        // emitting for it then would hand listeners a destroyed instance.
-        if (this._destroyed) return false
+        if (!settle) {
+          // The caller moves the camera on from the handoff itself, and the copy
+          // rides that move out, so it is released by time rather than by an ease.
+          this._holdLevel(LEVEL_TRANSITION)
+        } else {
+          this._pendingClimb = () => this.emit('drillup', payload)
+          await this.camera.easeTo({
+            ...frame.camera,
+            duration: LEVEL_TRANSITION,
+            ease: 'cubicOut',
+          })
+          // The map can be torn down while the camera eases; announcing or
+          // emitting for it then would hand listeners a destroyed instance.
+          if (this._destroyed) return false
+          // Aborted mid-ease. The climb had already happened, so it still
+          // reports true, and the abort has emitted its event; announcing it now
+          // would talk over whatever replaced it.
+          if (level !== this._levelChange) return true
+          this._pendingClimb = null
+        }
       }
 
-      this.a11y?.announce(this._drillAnnouncement())
-      this.emit('drillup', {
-        to: this.mapId,
-        depth: this._drillStack.length,
-        instance: this,
-      })
+      if (announce) this.a11y?.announce(this._drillAnnouncement())
+      this.emit('drillup', payload)
       return true
     } finally {
-      this._releaseLevel()
-      this._drilling = false
+      this._finishLevel(level)
     }
   }
 
@@ -2662,6 +2994,7 @@ class ApexMaps extends BaseChart {
     feature: NormalizedFeature,
     series: FeatureSeries,
     options: DrilldownOptions,
+    change: LevelChangeOptions = {},
   ): Promise<boolean> {
     // Not while a map change is loading: the level on screen is about to be
     // replaced, and a drill that landed first would leave the drill trail and
@@ -2692,17 +3025,39 @@ class ApexMaps extends BaseChart {
     }
 
     this._drilling = true
+    const level = ++this._levelChange
+    const keys = [...this._drillKeys(), feature.key]
+    const done = this._drillBody(feature, series, options, target, context, change, level)
+    if (level === this._levelChange && this._drilling) this._levelInFlight = { keys, done }
+    return done
+  }
+
+  /** The body of `_drill`, once it has decided to go ahead as level change `level`. */
+  private async _drillBody(
+    feature: NormalizedFeature,
+    series: FeatureSeries,
+    options: DrilldownOptions,
+    target: MapSource,
+    context: DrilldownContext,
+    { motion = 'full', settle = true, announce = true }: LevelChangeOptions,
+    level: number,
+  ): Promise<boolean> {
+    // A fading copy another change left behind shows a level two swaps ago.
+    this._releaseLevel()
     const camera: CameraState = { ...this.viewport.camera }
     // A map change through `updateOptions` while the child loads makes this drill
-    // stale, in the same way it makes an older map change stale.
+    // stale, in the same way it makes an older map change stale. So does a newer
+    // level change, or an abort, which is what `_levelChange` counts.
     const token = this._geoLoad
+    const current = () => !this._destroyed && token === this._geoLoad && level === this._levelChange
+    const renderer = this.renderer as SvgRenderer
 
     try {
-      const loading = resolveMap(target as MapSource)
+      const loading = resolveMap(target)
       // Handled where it is awaited below; this only keeps a drill abandoned
       // before that point from leaving an unhandled rejection behind.
       loading.catch(() => {})
-      if (options.animate !== 'none') {
+      if (motion !== 'cut' && options.animate !== 'none') {
         await this.frameFeature(feature.key, {
           padding: 24,
           duration: 320,
@@ -2713,13 +3068,13 @@ class ApexMaps extends BaseChart {
       // The camera move and the pack fetch both cross the event loop, and the
       // reader can navigate away mid-flight. A destroyed map must not swap in
       // the child level; see the guard in render() for the full failure mode.
-      if (this._destroyed || token !== this._geoLoad) return false
+      if (!current()) return false
 
       let resolved: Awaited<ReturnType<typeof resolveMap>>
       try {
         resolved = await loading
       } catch (error) {
-        if (token !== this._geoLoad) return false
+        if (!current()) return false
         this.camera?.jumpTo(camera)
         this.warnings.push(
           `drilldown into "${feature.key}" failed: ${(error as Error).message ?? String(error)}`,
@@ -2728,7 +3083,7 @@ class ApexMaps extends BaseChart {
         return false
       }
 
-      if (this._destroyed || token !== this._geoLoad) return false
+      if (!current()) return false
 
       const meta = resolved.meta ?? (resolved.id ? mapMeta(resolved.id) : undefined)
       const ingested = this._ingest(resolved.data, meta)
@@ -2743,7 +3098,7 @@ class ApexMaps extends BaseChart {
         return false
       }
 
-      const animate = this._animateLevels()
+      const animate = motion !== 'cut' && this._animateLevels()
 
       // Where the parent feature sits on screen, measured while its projection is
       // still the live one. The child level covers the same geography, so this
@@ -2758,7 +3113,7 @@ class ApexMaps extends BaseChart {
       // fill written to the mark. The series is the fallback, and is also the
       // answer whenever there is no mark to read.
       const parentSeriesId = series.id
-      const parentPath = this.renderer.pathFor(parentSeriesId, feature.key || feature.index)
+      const parentPath = renderer.pathFor(parentSeriesId, feature.key || feature.index)
       // `data-fill` first: a textured feature's `fill` is `url(#id)`, which is not
       // a colour a reveal can develop out of. The flat colour it was painted over
       // is, and it is the one the reader read the value off.
@@ -2773,7 +3128,9 @@ class ApexMaps extends BaseChart {
         mapSource: this.userOptions.geo?.map,
         mapId: this.mapId,
         mapMeta: this.mapMeta,
-        geo: this.geo,
+        // Checked by `_drill` before this started, and only a level change
+        // replaces it, which this is the current one of.
+        geo: this.geo as NormalizedGeo,
         camera,
         key: feature.key,
       })
@@ -2791,7 +3148,7 @@ class ApexMaps extends BaseChart {
       // projection and is meaningless under the new fit.
       const settled: CameraState = { k: 1, x: 0, y: 0 }
       const handoff = parentRect
-        ? this._cameraForRect(this.viewport.measure(this.geo.collection), parentRect)
+        ? this._cameraForRect(this.viewport.measure(scoped.geo.collection), parentRect)
         : null
       this.camera?.stop()
       this.viewport.camera = handoff ?? settled
@@ -2799,7 +3156,7 @@ class ApexMaps extends BaseChart {
 
       this._buildSeries()
       this._draw()
-      this.renderer.applyCamera()
+      renderer.applyCamera()
       this._renderBreadcrumb()
       this._reportDiagnostics()
 
@@ -2807,7 +3164,7 @@ class ApexMaps extends BaseChart {
       // documented way to fetch a level's data is this event, and a handler that
       // only gets its turn once the motion has finished means the reader watches
       // the level arrive unstyled and colour itself in afterwards.
-      this.a11y?.announce(this._drillAnnouncement())
+      if (announce) this.a11y?.announce(this._drillAnnouncement())
       this.emit('drilldown', {
         key: feature.key,
         name: feature.name,
@@ -2817,6 +3174,10 @@ class ApexMaps extends BaseChart {
         featureCount: scoped.count,
         instance: this,
       })
+      // A handler that changed the map, moved to another level or tore the map
+      // down has taken over, and the ripple and the settle below belong to a
+      // level change that is no longer the current one.
+      if (!current()) return true
 
       // After the event, not before: a handler that fills in this level's data
       // redraws it, and a redraw rewrites exactly the fills the reveal seeds. This
@@ -2826,12 +3187,14 @@ class ApexMaps extends BaseChart {
 
       if (handoff && this.camera) {
         this._ghost?.fade(LEVEL_TRANSITION)
-        await this.camera.easeTo({ ...settled, duration: LEVEL_TRANSITION, ease: 'cubicOut' })
+        // Not settling leaves the camera on the handoff for the caller to move on
+        // from, and the copy to ride that move out: see `_climbBody`.
+        if (!settle) this._holdLevel(LEVEL_TRANSITION)
+        else await this.camera.easeTo({ ...settled, duration: LEVEL_TRANSITION, ease: 'cubicOut' })
       }
       return true
     } finally {
-      this._releaseLevel()
-      this._drilling = false
+      this._finishLevel(level)
     }
   }
 
@@ -2864,6 +3227,9 @@ class ApexMaps extends BaseChart {
     this.selection.clear()
     if (this.a11y) this.a11y.cursor = -1
     this.warnings = []
+    // What the options say is wrong is still wrong on the new level, the
+    // story's warnings and its drivers' among them.
+    this._warnUnimplemented()
     // A reveal still running belongs to the level being left, whose marks are
     // about to be pruned. Ending it here puts them back to what they were drawn
     // as first, so nothing is removed while holding a borrowed colour and nothing
@@ -2991,8 +3357,184 @@ class ApexMaps extends BaseChart {
    * counting marks never sees two.
    */
   private _releaseLevel(): void {
+    if (this._ghostTimer !== null) clearTimeout(this._ghostTimer)
+    this._ghostTimer = null
     this._ghost?.destroy()
     this._ghost = null
+  }
+
+  /** Release the copy after `ms`, for a level change that hands its camera on. */
+  private _holdLevel(ms: number): void {
+    if (this._ghostTimer !== null) clearTimeout(this._ghostTimer)
+    this._ghostTimer = setTimeout(() => {
+      this._ghostTimer = null
+      this._releaseLevel()
+    }, ms)
+  }
+
+  /**
+   * The tail of level change `level`, from its `finally`. Only while it is still
+   * the current one: a superseded change has handed the lock, the copy and the
+   * in-flight record to whatever replaced it, and releasing them here would
+   * take a newer change's copy off screen mid-fade, or free its lock.
+   */
+  private _finishLevel(level: number): void {
+    if (level !== this._levelChange) return
+    // A held copy is still fading, on a timer of its own.
+    if (this._ghostTimer === null) this._releaseLevel()
+    this._drilling = false
+    this._levelInFlight = null
+  }
+
+  /**
+   * Stop the level change in flight wherever it got to, so a newer one can start
+   * at once.
+   *
+   * Before a drill commits nothing has changed: the live level is the one it
+   * started from, and its continuation wakes to a stale number and returns
+   * without touching the map or emitting anything. After the commit, the level
+   * has changed and stays changed; only its settle, its copy and its ripple are
+   * cut short, each landing where it was going. A climb is committed as soon as
+   * it starts, so its `drillup` is emitted here rather than lost.
+   *
+   * The public drill calls keep refusing while a level change runs. This is the
+   * internal way past that, for a caller (a story scene) whose newest request
+   * is the only one that matters.
+   */
+  private _abortLevelChange(): void {
+    this._levelChange++
+    this._drilling = false
+    this._levelInFlight = null
+    this.camera?.stop()
+    this._releaseLevel()
+    this._endReveal()
+    const owed = this._pendingClimb
+    this._pendingClimb = null
+    // Last, once the map is consistent, since a listener may act on it.
+    owed?.()
+  }
+
+  /** The keys of the levels drilled into, outermost first. */
+  private _drillKeys(): string[] {
+    return this.drillPath.map((level) => level.key)
+  }
+
+  /**
+   * Drill to an absolute trail of keys from the top level, from wherever the map
+   * is, and resolve with the trail it reached.
+   *
+   * It climbs to the longest prefix the live trail shares with `keys` in one
+   * step, then drills each remaining key through the same code as a click, so
+   * `drilldown.map` functions, scoping and the `drilldown` event all behave as
+   * they do for a reader. Only the last level change animates; the ones on the
+   * way are cuts, because a reader shown each in turn would be watching the
+   * route rather than the destination.
+   *
+   * Latest wins. A call heading to the same trail as the one in flight joins it
+   * and then finishes whatever it left undone, and one heading anywhere else
+   * aborts it. A key that declines (absent at its level, or a drilldown that
+   * says no) stops the descent at the deepest level reached, and says why in
+   * the diagnostics.
+   *
+   * @param alive Checked after every await; once false the walk stops where it is.
+   */
+  private async _drillToPath(
+    keys: readonly string[],
+    change: LevelChangeOptions = {},
+    alive: () => boolean = () => true,
+  ): Promise<string[]> {
+    const target = keys.slice()
+    const joined = this._pathRun
+    if (joined && sameKeys(joined.keys, target)) {
+      // The token this call would have superseded. A newer call made while it
+      // waits takes the next one, and this call, being older, then has to leave
+      // the map to it rather than walk back to its own trail.
+      const waitedOn = this._pathToken
+      await joined.done
+      if (this._destroyed || !alive() || this._pathToken !== waitedOn) return this._drillKeys()
+    }
+
+    const token = ++this._pathToken
+    const live = () => !this._destroyed && token === this._pathToken && alive()
+    const done = this._walkPath(target, change, live)
+    const run = { keys: target, done }
+    this._pathRun = run
+    try {
+      return await done
+    } finally {
+      if (this._pathRun === run) this._pathRun = null
+    }
+  }
+
+  private async _walkPath(
+    target: string[],
+    { motion = 'full', settle = true, announce = true }: LevelChangeOptions,
+    live: () => boolean,
+  ): Promise<string[]> {
+    // A layout on its way decides the level the trail starts from.
+    if (this._layoutRun) {
+      await this._layoutRun.done
+      if (!live()) return this._drillKeys()
+    }
+    const inFlight = this._levelInFlight
+    if (inFlight && sameKeys(inFlight.keys, target)) {
+      await inFlight.done
+      if (!live()) return this._drillKeys()
+    } else if (this._drilling) {
+      this._abortLevelChange()
+    }
+
+    const from = this._drillKeys()
+    let common = 0
+    while (common < from.length && common < target.length && from[common] === target[common]) {
+      common++
+    }
+    const descend = target.slice(common)
+
+    if (from.length > common) {
+      await this._climb(from.length - common, {
+        motion: descend.length ? 'cut' : motion,
+        settle: descend.length ? false : settle,
+        announce,
+      })
+      if (!live()) return this._drillKeys()
+    }
+
+    for (let i = 0; i < descend.length; i++) {
+      const key = descend[i]
+      const last = i === descend.length - 1
+      const feature = this.geo?.features.find((f) => f.key === key)
+      const series = this.renderTargets.find(
+        (s): s is FeatureSeries => isFeatureSeries(s) && !!drilldownOf(s),
+      )
+      const options = series ? drilldownOf(series) : null
+      const noted = this.warnings.length
+      const entered =
+        feature && series && options
+          ? await this._drill(feature, series, options, {
+              motion: last ? motion : 'cut',
+              settle: last ? settle : false,
+              announce,
+            })
+          : false
+      if (!live()) break
+      if (!entered) {
+        // A drilldown that declined with a reason has reported it already.
+        if (this.warnings.length > noted) break
+        const reached = this._drillKeys()
+        const why = !feature
+          ? `"${key}" is not a feature of the level on screen`
+          : !options
+            ? 'no series on the level on screen has a drilldown'
+            : `the drilldown from "${key}" declined`
+        this.warnings.push(
+          `drill path ${JSON.stringify(target)} stopped at ${JSON.stringify(reached)}: ${why}.`,
+        )
+        this._reportDiagnostics()
+        break
+      }
+    }
+    return this._drillKeys()
   }
 
   /**
@@ -3029,6 +3571,22 @@ class ApexMaps extends BaseChart {
     }
 
     this._reveal = LevelReveal.run({ marks, seed, spread: LEVEL_REVEAL_SPREAD })
+  }
+
+  /**
+   * Finish a level reveal now, before anything rewrites the fills it holds.
+   *
+   * The reveal remembers each mark's fill from when it seeded and writes that
+   * back as its band releases. New data, new options or a legend toggle landing
+   * mid-ripple draws new fills, and without this the next band would put the old
+   * colours back over them. That is the documented "fetch the level's rows in
+   * the `drilldown` handler" pattern whenever the response is quick. Ending the
+   * reveal first restores what was drawn, and the redraw that follows then
+   * transitions from there to the new fills like any other update.
+   */
+  private _endReveal(): void {
+    this._reveal?.destroy()
+    this._reveal = null
   }
 
   private _renderBreadcrumb(): void {
@@ -3428,6 +3986,9 @@ class ApexMaps extends BaseChart {
   }
 
   private _onLegendToggle(classIndex: number, seriesIndex: number, muted?: boolean): void {
+    // Draining a class rewrites fills, so a ripple still running has to end
+    // first: see `_endReveal`.
+    this._endReveal()
     let marks = false
     for (const series of this.renderTargets) {
       if (series.index !== seriesIndex) continue
@@ -3590,6 +4151,12 @@ class ApexMaps extends BaseChart {
 
   private _relayout(): void {
     if (!this.rendered) return
+    // Asked before the plot changes: a scene framing a feature, left where it
+    // landed, is framed again for the new size rather than kept at a scale
+    // chosen for the old one.
+    const refit = this.story?.holdsFit() ?? false
+    // A `responsive` rule can swap the scenes for a shorter list at this width.
+    const stories = this._storyCache?.resolution
     const previousCenter = this.viewport.center()
     const previousZoom = this.viewport.camera.k
     // A resize must not un-spin the globe, for the same reason it must not
@@ -3626,6 +4193,8 @@ class ApexMaps extends BaseChart {
       this.warnings.length = warnings
     }
     this.renderer?.applyCamera()
+    if (this._storyResolution() !== stories) this._syncStory(stories, false)
+    else if (refit) this.story?.refit()
     this.emit('resized', {
       width: this.viewport.width,
       height: this.viewport.height,
@@ -3733,14 +4302,35 @@ class ApexMaps extends BaseChart {
   /** Replace series data, tweening fills rather than rebuilding the DOM. */
   updateSeries(series: readonly Series[]): this {
     this.userOptions = merge(this.userOptions, { series })
+    // Written to the options all the same, where the scenes that draw the
+    // configured series pick it up. Saying so saves a puzzled search for why
+    // the map did not change.
+    this._redrawSeries(
+      this._sceneOverlay?.series
+        ? 'the current story scene sets series, so this update applies to the scenes that do not.'
+        : undefined,
+    )
+    return this
+  }
+
+  /**
+   * Redraw the series from the options as they resolve now, tweening fills
+   * rather than rebuilding the DOM. Shared by `updateSeries` and a scene's
+   * series, which differ only in where the new series are written.
+   */
+  private _redrawSeries(note?: string): void {
     this.config = this._resolveConfig()
-    this.warnings = []
+    this.warnings = note ? [note] : []
+    // The option warnings still hold, and a scene that draws its own series
+    // comes through here, so without them the story's warnings would vanish
+    // as soon as the reader reached one.
+    this._warnUnimplemented()
+    this._endReveal()
     this._buildSeries()
     this._draw()
     this._reconcileHeight()
     this._reportDiagnostics()
     this.emit('updated', { instance: this })
-    return this
   }
 
   /**
@@ -3755,16 +4345,569 @@ class ApexMaps extends BaseChart {
   ): Promise<this> {
     if (this._destroyed) return this
     const previous = this.config
+    // Read before anything changes: whether the reader was still on the scene
+    // as it landed, and which resolution of the story was in force.
+    const onScene = this.story?.settled ?? false
+    const stories = this._storyCache?.resolution
     this.userOptions = mergeOptions(this.userOptions, options ?? {})
     this.config = this._resolveConfig()
+    const rendering = this._deferToRender(previous)
+    if (rendering) return rendering
+    const mapChanged = this._mapChanged(previous)
+    const landed = await this._applyConfigChange(previous, { redrawGeometry })
+    if (landed && !this._destroyed) this._syncStory(stories, onScene || mapChanged)
+    return this
+  }
 
-    // Layout counts as a map change: `updateOptions({ geo: { layout: 'hex' } })`
-    // leaves `geo.map` alone but has to fetch and ingest different geometry, so
-    // comparing only `map` would change the config and redraw the old shapes.
-    // This is the path a geography-to-honeycomb toggle takes.
-    const mapChanged =
+  /**
+   * Bring the story in line with options that have just landed.
+   *
+   * The scene state lives in the overlay and the annotation filter, so it
+   * survives the update by itself. The scene is put back, as a cut, only when
+   * something could have moved the map off it: the story itself changed, the
+   * map changed (which resets the drill and the camera), a change was on its
+   * way, or the reader was still on the scene as it landed. A reader who had
+   * panned away keeps their view: the story never snaps back on its own.
+   */
+  private _syncStory(before: StoryResolution | undefined, reassert: boolean): void {
+    const resolution = this._storyResolution()
+    if (!resolution.states.length) {
+      if (this.story) void this._removeStory()
+      return
+    }
+    const story = this.story
+    if (!story) {
+      // A story added through the options opens as one added at render does.
+      this._configureStory()
+      const open = this._attachStoryDrivers()
+      this.story?.start(open ?? undefined)
+      return
+    }
+    if (resolution !== before) story.configure(resolution)
+    if (resolution !== before || reassert || story.changing) story.reassert()
+    // New drivers, or the same ones retitled for a new locale. A scroll driver
+    // that has just arrived reads the scene the page is on, which wins.
+    const open = this._attachStoryDrivers()
+    if (open && this._storyDrivers?.scroll && open.index !== story.index) {
+      void story.request(open.index, 'scroll')
+    }
+  }
+
+  /**
+   * Build the story's drivers from its resolved options: the scroll driver,
+   * the playback rules, the deep link and the controls. Rebuilt only when
+   * those options change; otherwise the controls are retitled and resynced.
+   *
+   * Attached only in the render tail, after the gestures, so a map destroyed
+   * while its geometry loads never creates an observer.
+   *
+   * @returns The opening scene the page chose (a deep link, or where a scroll
+   *   story's page already is), or null to open where the story says.
+   */
+  private _attachStoryDrivers(): { index: number; trigger: SceneTrigger; force: boolean } | null {
+    const story = this.story
+    if (!story || !this.plot || this._destroyed) {
+      this._detachStoryDrivers()
+      return null
+    }
+    const resolution = this._storyResolution()
+    const { drivers } = resolution
+    const key = JSON.stringify(drivers)
+    const current = this._storyDrivers
+    if (current?.key === key) {
+      // The scenes may have changed under the same drivers: the steps are
+      // bound to scenes again, and the controls redrawn for them.
+      if (current.resolution !== resolution) current.scroll?.refresh()
+      current.resolution = resolution
+      this._renderStoryControls()
+      return null
+    }
+    const hadAutoplay = !!current?.autoplay
+    this._detachStoryDrivers()
+    const set: StoryDriverSet = {
+      key,
+      resolution,
+      scroll: null,
+      autoplay: null,
+      deepLink: null,
+      controls: null,
+      warnings: [],
+    }
+    this._storyDrivers = set
+    const warn = (message: string) => {
+      if (set.warnings.includes(message) || this._storyDrivers !== set) return
+      set.warnings.push(message)
+      this.warnings.push(message)
+      this._reportDiagnostics()
+    }
+    let open: { index: number; trigger: SceneTrigger; force: boolean } | null = null
+
+    let linked = -1
+    if (drivers.deepLink) {
+      const param = drivers.deepLink
+      set.deepLink = new DeepLink(param)
+      const rival = GLOBAL.instances.some(
+        ({ instance }) =>
+          instance !== this &&
+          !instance._destroyed &&
+          instance._storyDrivers?.deepLink?.param === param,
+      )
+      if (rival) {
+        warn(
+          `story.deepLink "${param}" is also the parameter of another map on this page, so the two write over each other's scene. Give each its own name.`,
+        )
+      }
+      // Once per map, at its first render: after that the URL follows the
+      // story, and reading it again would only read back what was written.
+      const id = this._deepLinkRead ? null : set.deepLink.read()
+      this._deepLinkRead = true
+      if (id !== null) {
+        linked = story.ids.indexOf(id)
+        if (linked < 0) {
+          warn(
+            `the link asks for story scene "${id}", which this story does not have, so it opens where it would have anyway.`,
+          )
+        }
+      }
+    }
+
+    if (drivers.scroll) {
+      const scroll = new ScrollDriver(
+        {
+          element: this.element,
+          ids: () => story.ids,
+          initial: () => story.initial,
+          request: (index) => void story.request(index, 'scroll'),
+          warn,
+          reducedMotion: () => prefersReducedMotion(),
+        },
+        drivers.scroll,
+      )
+      set.scroll = scroll
+      const shown = scroll.attach()
+      // In a scroll story the page's position is the truth. A deep link moves
+      // it only from the very top: a page that opens scrolled is a reload that
+      // put the reader back where they were, and that is where they are.
+      if (linked >= 0 && scroll.atStart() && scroll.jump(linked)) {
+        open = { index: linked, trigger: 'deepLink', force: true }
+      } else open = { index: shown, trigger: 'start', force: true }
+      story.drive(scroll)
+      scroll.setCurrent(open.index)
+    } else if (linked >= 0) {
+      open = { index: linked, trigger: 'deepLink', force: false }
+    }
+
+    if (drivers.controls.show) {
+      set.controls = new StoryControls({
+        container: this.plot,
+        options: drivers.controls,
+        labels: this._text.story,
+        onGo: (index) => void story.request(index, 'controls'),
+        onPlay: (play) => story.setPlaying(play, 'controls'),
+      })
+    }
+
+    if (drivers.autoplay) {
+      set.autoplay = new Autoplay({
+        element: this.element,
+        hold: (name, on, reason) => story.hold(name, on, reason),
+        stop: (reason) => story.setPlaying(false, reason),
+      })
+      set.autoplay.attach()
+      // Once the opening scene has landed, so its dwell is reading time. Not on
+      // its own under reduced motion: content that moves by itself is motion,
+      // and the play button is there for a reader who wants it.
+      void story.opening.then(() => {
+        if (this.story !== story || this._storyDrivers !== set || this._destroyed) return
+        if (!prefersReducedMotion()) story.setPlaying(true, 'start')
+      })
+    } else if (hadAutoplay) {
+      story.setPlaying(false, 'api')
+      story.clearHolds()
+    }
+
+    this._renderStoryControls()
+    return open
+  }
+
+  /** Take the story's drivers down: every listener, observer and timer goes. */
+  private _detachStoryDrivers(): void {
+    const set = this._storyDrivers
+    if (!set) return
+    this._storyDrivers = null
+    set.scroll?.destroy()
+    set.autoplay?.destroy()
+    set.deepLink?.destroy()
+    set.controls?.destroy()
+    this.story?.drive(null)
+  }
+
+  /** Draw the controls for the target scene, in the locale's words. */
+  private _renderStoryControls(): void {
+    const controls = this._storyDrivers?.controls
+    const story = this.story
+    if (!controls || !story) return
+    controls.labels = this._text.story
+    controls.render(this._storyControlsState(story))
+  }
+
+  private _storyControlsState(story: Story): StoryControlsState {
+    return {
+      index: story.index,
+      count: story.count,
+      names: Array.from({ length: story.count }, (_, i) => story.sceneName(i)),
+      loop: story.loop,
+      playing: story.wantsToPlay,
+    }
+  }
+
+  /**
+   * Keep the drivers in step with the story, before the page hears of it: the
+   * controls and the current step follow the target, and the URL follows the
+   * scene once it has landed.
+   */
+  private _onStoryEvent<K extends ApexMapsEventName>(event: K, payload: ApexMapsEventMap[K]): void {
+    const set = this._storyDrivers
+    const story = this.story
+    if (!set || !story) return
+    if (event === 'sceneChange' || event === 'autoplayChange') {
+      set.controls?.sync(this._storyControlsState(story))
+      if (event === 'sceneChange') set.scroll?.setCurrent(story.index)
+    } else if (event === 'sceneChangeEnd' && set.deepLink) {
+      const { index, id } = payload as ApexMapsEventMap['sceneChangeEnd']
+      set.deepLink.write(index === story.initial ? null : id)
+    }
+  }
+
+  /** Build, reconfigure or drop the story controller to match the options. */
+  private _configureStory(): void {
+    const resolution = this._storyResolution()
+    if (!resolution.states.length) {
+      if (this.story) void this._removeStory()
+      return
+    }
+    if (this.story) this.story.configure(resolution)
+    else this.story = new Story(this._storyHost(), resolution)
+    // Installed even when empty: it is how `toSpec` tells that the level on
+    // screen is a scene's doing.
+    this._sceneOverlay ??= {}
+  }
+
+  /**
+   * Take a removed story's state off the map: its series, layout, annotation
+   * filter and scene text go, and the map draws its options again. The camera,
+   * the drill and the selection stay where they are, since they are live state
+   * the page may want to keep.
+   */
+  private async _removeStory(): Promise<void> {
+    this._detachStoryDrivers()
+    const story = this.story
+    this.story = null
+    story?.destroy()
+    this._sceneText = null
+    this._setAnnotationFilter(null, { animate: false })
+    if (this._sceneOverlay?.series) this._setSceneSeries(null)
+    else if (this.rendered) this._setupA11y()
+    await this._setLayout(null, { motion: 'cut' })
+    // A story added again while the layout went owns the overlay now.
+    if (this.story || this._destroyed) return
+    this._sceneOverlay = null
+    this.config = this._resolveConfig()
+  }
+
+  /**
+   * The `story` option resolved into one complete state per scene, memoised on
+   * everything that goes into it. A JSON comparison, as for `interaction`:
+   * the framework bindings hand over a fresh options tree on every render, so
+   * identity would resolve the story afresh each time.
+   */
+  private _storyResolution(): StoryResolution {
+    const base = this._baseConfig
+    const story = base.story
+    if (!hasScenes(story) && (story == null || Object.keys(story).length <= 1)) {
+      if (this._storyCache?.key !== '') {
+        this._storyCache = { key: '', resolution: resolveStory(null, NO_STORY_BASE) }
+      }
+      return this._storyCache.resolution
+    }
+    // The map the page named, not the level a drill has rewritten `geo.map` to.
+    const top = this._drillStack.length ? this._drillStack[0].mapSource : this.userOptions.geo?.map
+    const annotationIds = new Set<string>()
+    const generatedIds = new Set<string>()
+    const collect = (list: readonly { id?: string }[] | undefined, prefix: string) =>
+      (list ?? []).forEach((a, i) =>
+        a?.id ? annotationIds.add(a.id) : generatedIds.add(`${prefix}-${i}`),
+      )
+    collect(base.annotations?.points, 'point')
+    collect(base.annotations?.features, 'feature')
+    collect(base.annotations?.areas, 'area')
+    const drilldown = (base.series ?? []).some((s) => 'drilldown' in s && !!s.drilldown)
+    const layout = base.geo?.layout ?? null
+    const topId = typeof top === 'string' ? top : null
+
+    let key: string
+    try {
+      key = JSON.stringify([story, layout, [...annotationIds], [...generatedIds], drilldown, topId])
+    } catch {
+      // Unserialisable (a cycle): resolved afresh every time rather than never.
+      key = `#${Math.random()}`
+    }
+    if (this._storyCache?.key === key) return this._storyCache.resolution
+    const resolution = resolveStory(story, {
+      layout,
+      annotationIds,
+      generatedIds,
+      drilldown,
+      layoutAvailable: (name) => topId !== null && this._layoutExists(topId, name),
+    })
+    this._storyCache = { key, resolution }
+    return resolution
+  }
+
+  /**
+   * Whether `map` can be drawn in `layout`, asked the way drawing it would ask.
+   *
+   * This only knows the layouts that exist today, which all swap a named map
+   * for a layout pack of another id. A layout computed from the geometry
+   * itself, or one drawn from geometry passed as an object, would fail this
+   * check although `geo.layout` draws it, and every scene naming it would be
+   * dropped. Any new kind of layout has to be answered here the way its own
+   * draw path answers it, and the premium gate's grid check (which counts any
+   * scene layout as a grid) has to learn which kinds are grids.
+   */
+  private _layoutExists(map: string, layout: string): boolean {
+    try {
+      return this._sourceFor(map, layout) !== map
+    } catch {
+      return false
+    }
+  }
+
+  /**
+   * The camera target for a scene's view, on the level on screen.
+   *
+   * A view leaves the rotation to the level's own whenever it gives none,
+   * never to wherever the last scene turned the sphere, which would land the
+   * same scene differently by route. On a globe a place or a fit decides which
+   * way the sphere faces, so only the roll is supplied there.
+   */
+  private _sceneCamera(state: SceneState): CameraTarget | null {
+    if (!this.camera || !this.geo) return null
+    const vp = this.viewport
+    const opening: CameraTarget = { k: 1, x: 0, y: 0 }
+    if (vp.rotatable) opening.rotate = [...this._initialRotation]
+    const view = state.view as (ViewTarget & { rotate?: unknown }) | null
+    if (!view) return opening
+
+    let asked = view
+    if (vp.rotatable && view.rotate === undefined) {
+      const { center, fit } = view as { center?: unknown; fit?: unknown }
+      const facing =
+        vp.supportsRecentre() && (center !== undefined || (fit !== undefined && fit !== 'world'))
+      const turn: [number, number, number] = facing
+        ? [0, 0, this._initialRotation[2]]
+        : [...this._initialRotation]
+      asked = { ...view, rotate: turn } as ViewTarget
+    }
+    // A fit whose keys are all missing from this level, say, lands on the
+    // level's opening view; the note in the diagnostics says which keys.
+    return this._cameraForView(asked, `story scene "${state.id}"`) ?? opening
+  }
+
+  /**
+   * The map as `map.story` sees it. An object of closures rather than the
+   * map itself, so the engine reaches nothing it is not handed.
+   */
+  private _storyHost(): StoryHost {
+    const near = (a: number, b: number) => Math.abs(a - b) < 1e-6
+    const sameTurn = (a: readonly number[], b: readonly number[]) =>
+      a.every((angle, i) => near(((((angle - b[i]) % 360) + 540) % 360) - 180, 0))
+    const sameSet = (a: ReadonlySet<string>, b: ReadonlySet<string>) =>
+      a.size === b.size && [...a].every((v) => b.has(v))
+    const destroyed = () => this._destroyed
+    return {
+      get destroyed() {
+        return destroyed()
+      },
+      // The map itself, as the event payloads carry it.
+      instance: this,
+      live: () => ({
+        layout: this.config.geo?.layout ?? null,
+        layoutMarker: this._sceneOverlay?.layout ?? null,
+        drillPath: this._drillKeys(),
+        selection: [...this.selection].sort(),
+        seriesDrawn: this._seriesDrawn,
+        seriesOverlay: this._sceneOverlay?.series ?? null,
+      }),
+      quiesce: (state) => {
+        // A pan or spin still coasting writes the camera from a loop of its
+        // own, and a morph holds shapes mid-flight; both land or stop here.
+        this.zoomPan?.stop()
+        this.globe?.stop()
+        this._morph?.destroy()
+        this._morph = null
+        // A level change heading for this scene's level is left to finish,
+        // and the drill trail joins it. One heading anywhere else is stopped
+        // where it got to.
+        const inFlight = this._levelInFlight
+        const sameLevel =
+          !!inFlight &&
+          sameKeys(inFlight.keys, state.drillPath) &&
+          (this.config.geo?.layout ?? null) === state.effectiveLayout
+        if (this._drilling && !sameLevel) this._abortLevelChange()
+        // A layout on its way to this scene's is waited for; one on its way to
+        // another is superseded by the scene's own, through the load token.
+        const layout = this._layoutRun
+        if (layout) return layout.layout === state.effectiveLayout ? layout.done : null
+        if (!this._drilling) this.camera?.stop()
+        return null
+      },
+      setLayout: (layout, motion) => this._setLayout(layout, { motion }),
+      drillToPath: (keys, motion, alive) =>
+        this._drillToPath(keys, { motion, settle: false, announce: false }, alive),
+      setSeries: (series, redraw) => this._setSceneSeries(series, redraw),
+      setSelection: (keys) => {
+        this.setSelection(keys)
+      },
+      setAnnotations: (filter, animate) => {
+        const current = this._annotationFilter
+        const same =
+          (!current && !filter) ||
+          (!!current &&
+            !!filter &&
+            sameSet(current.owned, filter.owned) &&
+            sameSet(current.visible, filter.visible))
+        if (!same) this._setAnnotationFilter(filter, { animate })
+      },
+      setSceneText: (text, description) => {
+        const current = this._sceneText
+        if (current?.text === text && current?.description === description) return
+        if (text === null && !current) return
+        this._sceneText = text === null ? null : { text, description }
+        if (this.rendered) this._setupA11y()
+      },
+      planCamera: (state) => {
+        const camera = this.camera
+        const target = this._sceneCamera(state)
+        if (!camera || !target) return null
+        const move = camera.resolveMove(target)
+        const vp = this.viewport
+        const turns = !!move.rotation && !sameTurn(move.rotation, vp.rotation)
+        const still =
+          !move.camera ||
+          (near(move.camera.k, vp.camera.k) &&
+            near(move.camera.x, vp.camera.x) &&
+            near(move.camera.y, vp.camera.y))
+        const plan: CameraPlan = { turns, matches: !turns && still, size: [vp.width, vp.height] }
+        return plan
+      },
+      moveCamera: (state, transition, duration, ease) => {
+        const target = this._sceneCamera(state)
+        if (!target) return Promise.resolve(false)
+        return this._moveCamera(target, { transition, duration, ease })
+      },
+      motionOff: () =>
+        prefersReducedMotion() ||
+        this.config.chart.animations?.enabled === false ||
+        !motionBudget(this._markCount()).animate ||
+        // Frames do not run in a hidden tab, so a move awaiting them would
+        // stall every scene after it until the reader came back.
+        (typeof document !== 'undefined' && document.visibilityState === 'hidden'),
+      busy: () => this._drilling || !!this._layoutRun,
+      cheapTurns: () => motionBudget(this._markCount()).properties !== 'all',
+      plotSize: () => [this.viewport.width, this.viewport.height],
+      snapshot: () => ({
+        camera: { ...this.viewport.camera },
+        rotation: [...this.viewport.rotation],
+        drill: this._drillKeys(),
+        selection: [...this.selection].sort(),
+      }),
+      sameAsSnapshot: (snapshot) => {
+        const s = snapshot as {
+          camera: CameraState
+          rotation: number[]
+          drill: string[]
+          selection: string[]
+        } | null
+        if (!s) return false
+        const cam = this.viewport.camera
+        return (
+          near(s.camera.k, cam.k) &&
+          near(s.camera.x, cam.x) &&
+          near(s.camera.y, cam.y) &&
+          sameTurn(s.rotation, this.viewport.rotation) &&
+          sameKeys(s.drill, this._drillKeys()) &&
+          sameKeys(s.selection, [...this.selection].sort())
+        )
+      },
+      levelAnnouncement: () => this._drillAnnouncement(),
+      announce: (message) => this.a11y?.announce(message),
+      text: () => this._text.story,
+      emit: (event, payload) => {
+        this._onStoryEvent(event, payload)
+        this.emit(event, payload)
+      },
+    }
+  }
+
+  /**
+   * Layout counts as a map change: `updateOptions({ geo: { layout: 'hex' } })`
+   * leaves `geo.map` alone but has to fetch and ingest different geometry, so
+   * comparing only `map` would change the config and redraw the old shapes.
+   * This is the path a geography-to-honeycomb toggle takes, and a scene's
+   * layout takes it too.
+   */
+  private _mapChanged(previous: ResolvedOptions): boolean {
+    return (
       previous.geo?.map !== this.config.geo?.map ||
       (previous.geo?.layout ?? null) !== (this.config.geo?.layout ?? null)
+    )
+  }
+
+  /**
+   * render() is still loading its geometry, so nothing is drawn yet and the
+   * instance is half built. Drawing into it now would be overwritten by the
+   * render tail, which builds everything from the live config anyway, so the
+   * config already resolved is all a change has to leave behind. A map change
+   * also tells the render to load again, and the caller waits on that render:
+   * the geometry it loads is this call's map, so its failure is this call's.
+   * Any other change still resolves once the map is drawn, but it asked for no
+   * geometry and must not inherit a geometry error. Handing it the render's
+   * rejection reported one failure twice, and a `void map.updateOptions(...)`
+   * sent before the first render settled became an unhandled rejection.
+   *
+   * @returns The promise to hand the caller, or null when the map is drawn and
+   *   the change should be applied now.
+   */
+  private _deferToRender(previous: ResolvedOptions): Promise<this> | null {
+    if (!this._geometryPending || !this._rendering) return null
+    const mapChanged = this._mapChanged(previous)
+    if (mapChanged) this._geoLoad++
+    this._applyTheme()
+    this._applyStateVars()
+    this._measure()
+    if (mapChanged) return this._rendering
+    return this._rendering.then(
+      () => this,
+      () => this,
+    )
+  }
+
+  /**
+   * Bring the drawn map in line with a config that has just been resolved from
+   * `previous`: the body of `updateOptions` after its merge, shared with a
+   * scene's layout, which changes the config through the overlay instead.
+   *
+   * @param flags.instant Swap a changed representation with no morph and land
+   *   the camera at once, for a level change made as a cut.
+   * @returns Whether the change landed: false when the map was destroyed or a
+   *   newer map change superseded it while its geometry loaded.
+   */
+  private async _applyConfigChange(
+    previous: ResolvedOptions,
+    { redrawGeometry, instant }: { redrawGeometry?: boolean; instant?: boolean } = {},
+  ): Promise<boolean> {
+    const mapChanged = this._mapChanged(previous)
     const projectionChanged =
       JSON.stringify(previous.geo?.projection) !== JSON.stringify(this.config.geo?.projection)
     const sizeChanged =
@@ -3774,33 +4917,12 @@ class ApexMaps extends BaseChart {
       // the plot, which is a resize by any other name.
       this._reservedLegendWidth() !== reservedLegendWidth(previous.legend)
 
-    // render() is still loading its geometry, so nothing is drawn yet and the
-    // instance is half built. Drawing into it now would be overwritten by the
-    // render tail, which builds everything from the live config anyway, so the
-    // config merged above is all this call has to leave behind. A map change
-    // also tells the render to load again, and the caller waits on that render:
-    // the geometry it loads is this call's map, so its failure is this call's.
-    // Any other change still resolves once the map is drawn, but it asked for no
-    // geometry and must not inherit a geometry error. Handing it the render's
-    // rejection reported one failure twice, and a `void map.updateOptions(...)`
-    // sent before the first render settled became an unhandled rejection.
-    if (this._geometryPending && this._rendering) {
-      if (mapChanged) this._geoLoad++
-      this._applyTheme()
-      this._applyStateVars()
-      this._measure()
-      if (mapChanged) return this._rendering
-      return this._rendering.then(
-        () => this,
-        () => this,
-      )
-    }
-
     // Captured before the swap, because after it the marks hold the new shapes
     // and the old ones are gone. Both halves of the comparison are needed: the
     // shapes on screen now, and which region set they were a picture of.
     this._morph?.destroy()
     this._morph = null
+    this._endReveal()
     const morphFrom = mapChanged ? this._captureShapes() : null
     const morphSet = this._regionSetId()
     const wasGrid = !!this.mapMeta?.layout
@@ -3811,6 +4933,12 @@ class ApexMaps extends BaseChart {
         // trail is abandoned rather than left pointing at levels that no longer
         // relate to what is on screen. Drilling changes the map through its own
         // path, so it never reaches here.
+        //
+        // A level change still on its way is abandoned with it. Left to notice on
+        // its own, a drill waiting on a child pack held the lock until that pack
+        // settled, so the new map refused every drill in the meantime, and for
+        // good if the request hung.
+        if (this._drilling) this._abortLevelChange()
         this._resetDrill()
         const token = ++this._geoLoad
         this._mapChangeLoading = token
@@ -3819,18 +4947,19 @@ class ApexMaps extends BaseChart {
           resolved = await resolveMap(this._mapSource())
         } catch (error) {
           // Superseded before it failed: the newer change reports for itself.
-          if (token !== this._geoLoad) return this
+          if (token !== this._geoLoad) return false
           throw error
         } finally {
           if (this._mapChangeLoading === token) this._mapChangeLoading = 0
         }
         // Same race as render(): see the guard there.
-        if (this._destroyed) return this
+        if (this._destroyed) return false
         // A newer map change started while this one loaded, and it draws what
         // the config names now. Drawing this response would put a map on screen
         // that the config no longer asks for, in whichever order the two
-        // responses arrive.
-        if (token !== this._geoLoad) return this
+        // responses arrive. Returning here, before the camera reset below, is
+        // also what keeps a superseded layout from moving the camera.
+        if (token !== this._geoLoad) return false
         this.mapId = resolved.id
         this.mapMeta = resolved.meta ?? (resolved.id ? mapMeta(resolved.id) : undefined)
         this.geo = this._ingest(resolved.data, this.mapMeta)
@@ -3866,7 +4995,9 @@ class ApexMaps extends BaseChart {
     // Only between two pictures of the same regions. Changing `map` outright
     // shares no keys with what was on screen, so there is nothing to interpolate
     // along and the swap stays a swap.
-    if (morphFrom && morphSet && morphSet === this._regionSetId()) this._startMorph(morphFrom)
+    if (!instant && morphFrom && morphSet && morphSet === this._regionSetId()) {
+      this._startMorph(morphFrom)
+    }
 
     // A change of representation is a new view, so the camera goes back to that
     // view's fit. Two ways to get one: the `layout` option, and naming a layout
@@ -3887,8 +5018,11 @@ class ApexMaps extends BaseChart {
     // options alone: a pack can declare itself `fixed` and turn zoom and pan off.
     // Swapping a hex layout for real boundaries leaves `interaction` identical
     // and still has to give the gestures and the zoom controls back.
+    // So does a story starting or ceasing to be driven by the page's scroll,
+    // which changes the gestures' defaults with `interaction` untouched.
     if (
       mapChanged ||
+      this._gesturesForScroll !== this._scrollStory() ||
       JSON.stringify(previous.interaction) !== JSON.stringify(this.config.interaction)
     ) {
       this._attachInteraction()
@@ -3900,6 +5034,7 @@ class ApexMaps extends BaseChart {
         this.zoomControls.render(this._zoomControlsState())
       }
       if (this.drillPath.length) this._renderBreadcrumb()
+      this._renderStoryControls()
     }
     // Outside the branch above: a projection change can turn a drag into a globe
     // spin with `interaction` untouched, and the surface has to claim that drag.
@@ -3911,7 +5046,133 @@ class ApexMaps extends BaseChart {
     this._checkPremium()
     this._evaluateLicense()
     this.emit('updated', { instance: this })
-    return this
+    return true
+  }
+
+  /**
+   * Draw `series` in place of the configured ones, or the configured ones again
+   * for null, without writing either into `userOptions`; see `SceneOverlay`.
+   *
+   * @param redraw Redraw now, as `updateSeries` does. False only records them,
+   *   for a caller about to change level, whose entry into the new level then
+   *   draws it in these series from the start.
+   */
+  private _setSceneSeries(series: readonly Series[] | null, redraw = true): void {
+    const overlay: SceneOverlay = { ...this._sceneOverlay }
+    if (series) overlay.series = series
+    else delete overlay.series
+    this._sceneOverlay = overlay
+    if (redraw && this.geo && this.renderer) this._redrawSeries()
+    else this.config = this._resolveConfig()
+  }
+
+  /**
+   * Draw the top level in a layout, or in real boundaries for `'none'`, or as
+   * `geo.layout` says for null, without writing it into `userOptions`.
+   *
+   * A layout is a representation of the top level, so the map climbs there
+   * first, as a cut: a layout set while drilled would otherwise be applied to
+   * the child map, which is what `geo.map` names while drilled. Then the config
+   * changes through the overlay and lands through the same path a page's own
+   * `geo.layout` change takes, so the fetch, the morph and the camera reset
+   * behave identically, and so does a newer change superseding this one while
+   * it loads.
+   *
+   * Latest wins, as for `_drillToPath`: a call for the layout already on its
+   * way joins it.
+   *
+   * @returns Whether the map now shows that layout: false when a newer change
+   *   superseded this one, the map was destroyed, or the layout failed to load
+   *   (which is reported in the diagnostics, and puts the overlay back).
+   */
+  private async _setLayout(
+    layout: SceneOverlay['layout'] | null,
+    { motion = 'full' }: Pick<LevelChangeOptions, 'motion'> = {},
+  ): Promise<boolean> {
+    if (this._destroyed) return false
+    const wanted = layout ?? undefined
+    const effective =
+      wanted === undefined
+        ? (this._baseConfig.geo?.layout ?? null)
+        : wanted === 'none'
+          ? null
+          : wanted
+
+    const run = this._layoutRun
+    if (run && run.layout === effective) return run.done
+    const token = ++this._layoutToken
+    if (!run && effective === (this.config.geo?.layout ?? null)) {
+      // Nothing to draw differently; the overlay only records who decided it.
+      this._sceneOverlay = { ...this._sceneOverlay, layout: wanted }
+      if (wanted === undefined) delete this._sceneOverlay.layout
+      this.config = this._resolveConfig()
+      return true
+    }
+
+    // Any trail being walked, or level change on its way, is heading for a level
+    // of the representation this replaces.
+    this._pathToken++
+    if (this._drilling) this._abortLevelChange()
+
+    // Recorded before the climb below yields, so that a call made in that gap
+    // sees this one on its way: one for the same layout joins it, and any other
+    // takes the next token, which this one checks when it wakes.
+    const record: { layout: string | null; done: Promise<boolean> } = {
+      layout: effective,
+      done: Promise.resolve(false),
+    }
+    record.done = this._landLayout(wanted, motion, token, record)
+    this._layoutRun = record
+    try {
+      return await record.done
+    } finally {
+      if (this._layoutRun === record) this._layoutRun = null
+    }
+  }
+
+  /** The body of `_setLayout` from its climb on, for the layout change `token`. */
+  private async _landLayout(
+    wanted: SceneOverlay['layout'],
+    motion: NonNullable<LevelChangeOptions['motion']>,
+    token: number,
+    record: { layout: string | null; done: Promise<boolean> },
+  ): Promise<boolean> {
+    if (this._drillStack.length) {
+      await this._climb(Infinity, { motion: 'cut', settle: false, announce: false })
+      // A newer layout arrived while the climb yielded, and has already set the
+      // overlay and the config its own way.
+      if (this._destroyed || token !== this._layoutToken) return false
+    }
+
+    const before = this._sceneOverlay
+    const previous = this.config
+    const overlay: SceneOverlay = { ...before, layout: wanted }
+    if (wanted === undefined) delete overlay.layout
+    this._sceneOverlay = overlay
+    this.config = this._resolveConfig()
+
+    const pending = this._deferToRender(previous)
+    if (pending) {
+      return pending.then(
+        () => !this._destroyed,
+        () => false,
+      )
+    }
+    return this._applyConfigChange(previous, { instant: motion === 'cut' }).catch(
+      (error: unknown) => {
+        // Only the change still current speaks for the overlay: a superseded
+        // one failing says nothing about the layout now on its way.
+        if (this._layoutRun === record && !this._destroyed) {
+          this._sceneOverlay = before
+          this.config = this._resolveConfig()
+          this.warnings.push(
+            `the scene layout could not be drawn: ${(error as Error)?.message ?? String(error)}`,
+          )
+          this._reportDiagnostics()
+        }
+        return false
+      },
+    )
   }
 
   toggleSelection(key: string): this {
@@ -4120,49 +5381,271 @@ class ApexMaps extends BaseChart {
     return false
   }
 
-  /** Frame a feature by key. */
+  /**
+   * Frame a feature by key. Resolves `true` once the camera has arrived, and
+   * `false` if the key is not on this level or the move was interrupted.
+   */
   async frameFeature(
     key: string,
     options: {
       padding?: Padding
       duration?: number
-      transition?: 'fly' | 'ease' | 'jump'
+      transition?: ViewTransition
     } = {},
-  ): Promise<void> {
+  ): Promise<boolean> {
+    // Quietly, unlike `setView`: asking for a key the level lacks has always
+    // been a plain no, and callers rely on it to probe.
     const feature = this.geo?.features.find((f) => f.key === key)
-    if (!feature?.geometry || !this.camera) return
-    // Measure the normalized geometry, never `raw`: raw may carry unrepaired
-    // winding, which d3-geo reads as the inverse of the intended polygon.
-    const geo = { type: 'Feature' as const, geometry: feature.geometry, properties: {} }
+    if (!feature?.geometry || !this.camera) return false
+    const target = this._cameraForView({ fit: [key], padding: options.padding })
+    if (!target) return false
+    return this._moveCamera(target, options)
+  }
 
-    if (this.viewport.supportsRecentre()) {
-      // On a globe the feature may be behind the planet, where it projects to
+  /**
+   * Move to an absolute view: frame data, features, a box or the world, centre
+   * on a place at a zoom, or turn the sphere to a rotation. The same view lands
+   * in the same place from wherever the map is, which is what separates it from
+   * the relative camera calls.
+   *
+   * Resolves `true` once the view has landed, and `false` when the move was
+   * interrupted (a gesture, another move) or the view could not be resolved, in
+   * which case the reason is in the diagnostics.
+   *
+   * `zoom` here is the camera scale, as `map.zoom` reports it, not the web-map
+   * level in `getView().zoom`, so `setView(getView())` is not a round trip.
+   */
+  async setView(view: ViewTarget, options: SetViewOptions = {}): Promise<boolean> {
+    if (this._destroyed || !this.camera || !this.geo) return false
+    const target = this._cameraForView(view, 'setView')
+    if (!target) return false
+    // A pan or spin still coasting writes the camera from its own frame loop,
+    // which `camera.stop()` does not reach, and would drag the move off course.
+    this.zoomPan?.stop()
+    this.globe?.stop()
+    return this._moveCamera(target, options)
+  }
+
+  /** Run a resolved move with the named transition. */
+  private _moveCamera(
+    target: CameraTarget,
+    {
+      transition = 'fly',
+      duration,
+      ease,
+    }: { transition?: ViewTransition; duration?: number; ease?: string },
+  ): Promise<boolean> {
+    const camera = this.camera
+    if (!camera) return Promise.resolve(false)
+    if (transition === 'jump') {
+      camera.jumpTo(target)
+      return Promise.resolve(true)
+    }
+    if (transition === 'ease') return camera.easeTo({ ...target, duration, ease })
+    return camera.flyTo({ ...target, duration, ease })
+  }
+
+  /**
+   * The camera move that lands on a view, measured now against the level on
+   * screen, or null when the view cannot be resolved.
+   *
+   * @param warn Explain a view that cannot be honoured in the diagnostics, each
+   *   note starting with this. Off for `frameFeature`, whose callers have
+   *   always probed keys quietly.
+   */
+  private _cameraForView(view: ViewTarget, warn: string | false = false): CameraTarget | null {
+    // Collected and reported once at the end: the report prints every warning
+    // and join line the map has, so reporting per note would print the whole
+    // group again for each one, and a note already on the list adds nothing.
+    let added = false
+    const note = (message: string) => {
+      if (!warn) return
+      const line = `${warn}: ${message}`
+      if (this.warnings.includes(line)) return
+      this.warnings.push(line)
+      added = true
+    }
+    try {
+      return this._resolveView(view, note)
+    } finally {
+      if (added) this._reportDiagnostics()
+    }
+  }
+
+  /** The body of `_cameraForView`, reporting what it cannot honour to `note`. */
+  private _resolveView(view: ViewTarget, note: (message: string) => void): CameraTarget | null {
+    const camera = this.camera
+    if (!camera || !this.geo) return null
+    const vp = this.viewport
+    const { fit, center, rotate, zoom, padding } = (view ?? {}) as {
+      fit?: unknown
+      center?: unknown
+      rotate?: unknown
+      zoom?: unknown
+      padding?: Padding
+    }
+
+    if (fit !== undefined && center !== undefined) {
+      note('a view takes fit or center, not both, so this one was not applied.')
+      return null
+    }
+    let turn: Rotation | undefined
+    if (rotate !== undefined) {
+      const angles = rotationOf(rotate)
+      if (!angles) {
+        note(`rotate ${JSON.stringify(rotate)} is not [lambda, phi] or [lambda, phi, gamma].`)
+        return null
+      }
+      if (vp.rotatable) turn = angles
+      else note('rotate was ignored: this projection cannot be turned.')
+    }
+    if (zoom !== undefined && !(typeof zoom === 'number' && Number.isFinite(zoom) && zoom > 0)) {
+      note(`zoom ${JSON.stringify(zoom)} is not a positive number, so this view was not applied.`)
+      return null
+    }
+    const scale = (k: number) => {
+      const { minZoom, maxZoom } = camera.options
+      const clamped = Math.min(maxZoom, Math.max(minZoom, k))
+      if (clamped !== k) {
+        note(`zoom ${k} is outside interaction.zoom min and max, so it was clamped to ${clamped}.`)
+      }
+      return clamped
+    }
+    // On a globe a place or a fit decides which way the sphere faces, so only
+    // the roll of a `rotate` given with one can apply.
+    const facingDecided =
+      vp.supportsRecentre() && (center !== undefined || (fit ?? 'world') !== 'world')
+    if (turn && facingDecided && (turn[0] !== 0 || turn[1] !== 0)) {
+      note(
+        'on a globe the fit or center decides lambda and phi, so only the gamma of rotate applies.',
+      )
+    }
+
+    if (fit !== undefined) {
+      if (zoom !== undefined) note('zoom was ignored: a fit decides its own zoom.')
+      return this._cameraForFit(fit, padding ?? 24, turn, note)
+    }
+    if (padding !== undefined) note('padding was ignored: it only applies to a fit.')
+
+    if (center !== undefined) {
+      if (!isLonLatPair(center)) {
+        note(`center ${JSON.stringify(center)} is not [longitude, latitude].`)
+        return null
+      }
+      return { center: [center[0], center[1]], zoom: scale((zoom as number) ?? 1), rotate: turn }
+    }
+
+    if (rotate !== undefined) {
+      // From the opening framing, scaled about the middle of the plot, rather
+      // than about wherever the reader has panned to: that is what keeps a turn
+      // the same view from any starting point.
+      const k = scale((zoom as number) ?? 1)
+      const cx = vp.width / 2
+      const cy = vp.height / 2
+      return { k, x: cx * (1 - k), y: cy * (1 - k), rotate: turn }
+    }
+
+    note('a view needs one of fit, center or rotate.')
+    return null
+  }
+
+  /**
+   * The move that frames `fit`, with `padding`, on the level on screen.
+   *
+   * Extracted from `frameFeature`, which now comes through here with one key,
+   * so the two cannot disagree.
+   */
+  private _cameraForFit(
+    fit: unknown,
+    padding: Padding,
+    turn: Rotation | undefined,
+    note: (message: string) => void,
+  ): CameraTarget | null {
+    const camera = this.camera
+    const geo = this.geo
+    if (!camera || !geo) return null
+    const vp = this.viewport
+
+    let object: unknown
+    if (fit === 'data') object = geo.collection
+    else if (fit === 'world') object = { type: 'Sphere' as const }
+    else if (
+      Array.isArray(fit) &&
+      fit.length === 4 &&
+      fit.every((n) => typeof n === 'number' && Number.isFinite(n))
+    ) {
+      object = bboxToPolygon(fit as [number, number, number, number])
+    } else if (Array.isArray(fit) && fit.length && fit.every((k) => typeof k === 'string')) {
+      // The first feature per key, as `frameFeature` has always taken. Measured
+      // on the normalized geometry, never `raw`: raw may carry unrepaired
+      // winding, which d3-geo reads as the inverse of the intended polygon.
+      const found: {
+        type: 'Feature'
+        geometry: NormalizedFeature['geometry']
+        properties: object
+      }[] = []
+      const missing: string[] = []
+      for (const key of fit as string[]) {
+        const feature = geo.features.find((f) => f.key === key)
+        if (feature?.geometry)
+          found.push({ type: 'Feature', geometry: feature.geometry, properties: {} })
+        else missing.push(key)
+      }
+      if (missing.length) {
+        note(`fit names ${missing.map((k) => `"${k}"`).join(', ')}, not on the level on screen.`)
+      }
+      if (!found.length) return null
+      object = found.length === 1 ? found[0] : { type: 'FeatureCollection', features: found }
+    } else {
+      note(
+        `fit ${JSON.stringify(fit)} is not 'data', 'world', a [west, south, east, north] box or a list of keys.`,
+      )
+      return null
+    }
+
+    if (vp.supportsRecentre() && fit !== 'world') {
+      // On a globe what is framed may be behind the planet, where it projects to
       // nothing and there is no box to fit. So the turn is decided first, from
       // geography rather than pixels, and the framing is measured against the
       // sphere as it will be once the turn lands.
-      const center = Viewport.centroid(geo)
-      if (!center.every(Number.isFinite)) return
-      const rotation = this.viewport.rotationFor(center)
-      const bounds = this.viewport.underRotation(rotation, () => this.viewport.measure(geo))
-      if (!bounds) return
-      const next = this.viewport.underRotation(rotation, () =>
-        this.viewport.cameraForBounds(bounds, {
-          padding: options.padding ?? 24,
-          maxZoom: this.camera?.options.maxZoom,
-        }),
-      )
-      const { transition = 'fly', duration } = options
-      const move = { center, zoom: next.k, duration }
-      if (transition === 'jump') return void this.camera.jumpTo(move)
-      if (transition === 'ease') return this.camera.easeTo(move)
-      return this.camera.flyTo(move)
+      const center = Viewport.centroid(object)
+      if (center.every(Number.isFinite)) {
+        const facing = vp.rotationFor(center)
+        const rotation: Rotation = turn ? [facing[0], facing[1], turn[2]] : facing
+        const next = this._underTurn(rotation, () => {
+          const bounds = vp.measure(object)
+          return bounds ? camera.cameraForBounds(bounds, { padding }) : null
+        })
+        if (!next) return null
+        return { center, zoom: next.k, rotate: turn ? rotation : undefined }
+      }
     }
 
     // Seam-aware: Russia or Fiji, cut at the antimeridian, would otherwise
     // measure as the whole width of the map and frame the world.
-    const bounds = this.viewport.frameBounds(geo)
-    if (!bounds) return
-    await this.camera.fitBounds(bounds, options)
+    const measure = () => {
+      const bounds = vp.frameBounds(object)
+      return bounds ? camera.cameraForBounds(bounds, { padding }) : null
+    }
+    const next = turn ? this._underTurn(turn, measure) : measure()
+    if (!next) return null
+    return turn ? { ...next, rotate: turn } : next
+  }
+
+  /**
+   * Run `fn` with the viewport turned to `rotation`, then turn it back. Like
+   * `viewport.underRotation`, except that the viewport's own record of its
+   * rotation moves too, which the seam test in `frameBounds` reads.
+   */
+  private _underTurn<T>(rotation: Rotation, fn: () => T): T {
+    const vp = this.viewport
+    const previous = vp.rotation
+    vp.setRotation(rotation)
+    try {
+      return fn()
+    } finally {
+      vp.setRotation(previous)
+    }
   }
 
   /**
@@ -4218,15 +5701,17 @@ class ApexMaps extends BaseChart {
    * Reset the camera to the initial fit, and a spun globe to the rotation it
    * opened at: on an orthographic the spin *is* where the reader has navigated
    * to, so resetting the camera alone would leave the map where they left it.
+   *
+   * Resolves `true` once the camera has arrived, `false` if it was interrupted.
    */
   async resetView(
     options: {
       padding?: Padding
       duration?: number
-      transition?: 'fly' | 'ease' | 'jump'
+      transition?: ViewTransition
     } = {},
-  ): Promise<void> {
-    if (!this.camera || !this.geo) return
+  ): Promise<boolean> {
+    if (!this.camera || !this.geo) return false
     if (this.viewport.rotatable && !sameRotation(this.viewport.rotation, this._initialRotation)) {
       this.rotateTo(this._initialRotation)
     }
@@ -4241,15 +5726,11 @@ class ApexMaps extends BaseChart {
     let next: CameraState = { k: 1, x: 0, y: 0 }
     if (padding !== undefined) {
       const bounds = this.viewport.frameBounds(this._fitTarget ?? this.geo.collection)
-      if (!bounds) return
-      next = this.viewport.cameraForBounds(bounds, {
-        padding,
-        maxZoom: this.camera.options.maxZoom,
-      })
+      if (!bounds) return false
+      // Through the camera, which keeps a fit below the minimum zoom centred.
+      next = this.camera.cameraForBounds(bounds, { padding })
     }
-    if (transition === 'jump') return void this.camera.jumpTo(next)
-    if (transition === 'ease') return this.camera.easeTo({ ...next, duration })
-    return this.camera.flyTo({ ...next, duration })
+    return this._moveCamera(next, { transition, duration })
   }
 
   /**
@@ -4267,10 +5748,17 @@ class ApexMaps extends BaseChart {
    * dashboards, static export and agent authoring possible.
    */
   toSpec(): ApexMapsOptions {
+    // The page's options, not what a story scene has laid over them: the scenes
+    // are in the spec already, and a spec saved mid-story has to rebuild the
+    // story rather than freeze one of its scenes into the base options.
+    let spec = this._baseConfig
+    // For the same reason the level on screen, while a scene owns it, is not the
+    // map the spec names. A drill rewrites `geo.map` to the child's, so the map
+    // the page gave is read from the top of the trail instead.
+    const top = this._drillStack[0]
+    if (this._sceneOverlay && top) spec = { ...spec, geo: { ...spec.geo, map: top.mapSource } }
     return JSON.parse(
-      JSON.stringify(this.config, (_key, value) =>
-        typeof value === 'function' ? undefined : value,
-      ),
+      JSON.stringify(spec, (_key, value) => (typeof value === 'function' ? undefined : value)),
     ) as ApexMapsOptions
   }
 
@@ -4389,6 +5877,7 @@ class ApexMaps extends BaseChart {
       center: this.viewport.center(),
       zoom: this.viewport.webZoom(),
       k: this.viewport.camera.k,
+      rotate: this.rotation,
     }
   }
 
@@ -4466,6 +5955,15 @@ class ApexMaps extends BaseChart {
         'geo.boundaries is not a rendering policy yet; packs record their boundary policy in mapMeta()',
       )
     }
+    // The story's own checks ride along here, because this runs on every
+    // render and options change, right before the diagnostics are reported.
+    this.warnings.push(...this._storyResolution().warnings)
+    this.warnings.push(...(this._storyDrivers?.warnings ?? []))
+    if (this._scrollStory() && o.interaction?.zoom?.wheel === true) {
+      this.warnings.push(
+        'interaction.zoom.wheel is on in a scroll story, so the wheel over the pinned map zooms it instead of scrolling the story on.',
+      )
+    }
   }
 
   /**
@@ -4536,11 +6034,19 @@ class ApexMaps extends BaseChart {
    *   Defaults to the drawn map's.
    */
   private _configPremium(meta: MapMeta | undefined = this.mapMeta): PremiumFeature[] {
-    const config = this.config
+    // The page's own options, not what a scene lays over them, with every
+    // scene's series and layout counted alongside: a licensed series type or a
+    // grid layout in any scene is used by the story, so the verdict is the same
+    // on every scene and never changes as the reader moves through it.
+    const config = this._baseConfig
+    const scenes: { series?: unknown; layout?: unknown }[] = hasScenes(config.story)
+      ? ((config.story?.scenes ?? []) as unknown as { series?: unknown; layout?: unknown }[])
+      : []
     const used: PremiumFeature[] = []
     const use = (feature: PremiumFeature) => used.push(feature)
 
-    if (config.chart.context === 'story') use('story')
+    // `context: 'story'` stays an alias, from before the story engine existed.
+    if (config.chart.context === 'story' || scenes.length) use('story')
     if (config.link?.group) use('linkGroup')
     // Configured, not drawn: a map below `minZoom`, or briefly on a projection
     // the tiles cannot use, would otherwise gain and lose the watermark as the
@@ -4574,9 +6080,25 @@ class ApexMaps extends BaseChart {
     // representation. `mapMeta` is set before `_checkPremium` runs on every path
     // that can change the map, so the answer stays recomputable.
     if (meta?.layout) use('gridLayout')
+    else if (scenes.length) {
+      // While a scene draws real boundaries or a drilled level, the geometry
+      // on screen has no layout, but the story still draws one somewhere. Read
+      // off the resolved scenes, which have already dropped a layout the map
+      // does not have, as drawing it would.
+      const top = this._drillStack[0]?.mapMeta ?? meta
+      const layouts = this._storyResolution().states.some((s) => s.effectiveLayout !== null)
+      if (layouts || top?.layout) use('gridLayout')
+    }
 
-    for (const series of config.series ?? []) {
-      if (series.type === 'arc' || series.type === 'line') use('routes')
+    const sceneSeries = scenes.flatMap((scene) =>
+      Array.isArray(scene?.series) ? (scene.series as Series[]) : [],
+    )
+    for (const series of [...(config.series ?? []), ...sceneSeries]) {
+      if (!series || typeof series !== 'object') continue
+      // A scene's series are as the page wrote them, so the type may be left
+      // to `chart.type`, as it is for configured ones.
+      const type = series.type ?? config.chart.type ?? 'choropleth'
+      if (type === 'arc' || type === 'line') use('routes')
       // A `cluster` object present at all means clustering is on, so only an
       // explicit `enabled: false` opts out.
       if ('cluster' in series && series.cluster && series.cluster.enabled !== false) {
@@ -4584,10 +6106,10 @@ class ApexMaps extends BaseChart {
       }
       // Priced with clustering, not with the free point series: both summarise
       // points into an aggregate the reader cannot get back to the originals from.
-      if (series.type === 'hexbin') use('hexbin')
+      if (type === 'hexbin') use('hexbin')
       // Priced with the grid layouts: both draw the geography as something
       // other than its own outline.
-      if (series.type === 'pixel') use('pixelMap')
+      if (type === 'pixel') use('pixelMap')
       // Configured counts as used: the reader can drill whether or not they have
       // clicked yet, exactly as with a link group.
       if ('drilldown' in series && series.drilldown) use('drilldown')
@@ -4973,13 +6495,37 @@ class ApexMaps extends BaseChart {
     const speed = resolveSpeed(anim.speed)
     if (speed <= 0 || !motionBudget(this._markCount()).animate) return
 
-    this.element.classList.add('apexmaps--enter')
-    this._enterTimer = setTimeout(() => {
+    const play = () => {
+      this.element.classList.add('apexmaps--enter')
+      this._enterTimer = setTimeout(() => {
+        this._enterTimer = null
+        // Removed once played so the class cannot re-trigger on a later
+        // stylesheet or class-list mutation.
+        this.element.classList.remove('apexmaps--enter')
+      }, speed + 80)
+    }
+    const opening = this.story?.opening
+    if (!opening) {
+      play()
+      return
+    }
+
+    // A story opens on a scene, which may have a level to load first. The
+    // marks stay hidden until it lands and then fade in, so the reader sees the
+    // scene arrive rather than the map it starts from, but never for longer
+    // than the cap: a slow level is no reason to show nothing.
+    this.element.classList.add('apexmaps--story-hold')
+    let released = false
+    const release = () => {
+      if (released || this._destroyed) return
+      released = true
+      if (this._enterTimer !== null) clearTimeout(this._enterTimer)
       this._enterTimer = null
-      // Removed once played so the class cannot re-trigger on a later
-      // stylesheet or class-list mutation.
-      this.element.classList.remove('apexmaps--enter')
-    }, speed + 80)
+      this.element.classList.remove('apexmaps--story-hold')
+      play()
+    }
+    this._enterTimer = setTimeout(release, STORY_ENTRANCE_HOLD)
+    void opening.then(release)
   }
 
   /**
@@ -5083,6 +6629,10 @@ class ApexMaps extends BaseChart {
     // no width matches none. Otherwise the width the rules were matched at, so
     // this answers for the same rules the config holds.
     const width = this._matchedWidth
+    // Series a scene draws were passed by the scene, and stand in for the
+    // page's whole, so that is where a series option is looked for.
+    const scene = this._sceneOverlay?.series
+    if (scene && path[0] === 'series') return passedOption({ series: scene }, Infinity, path)
     return passedOption(this.userOptions, width > 0 ? width : Infinity, path)
   }
 
@@ -5125,6 +6675,12 @@ class ApexMaps extends BaseChart {
     if (this._resizeRaf !== null) cancelAnimationFrame(this._resizeRaf)
     if (this._rotateRaf !== null) cancelAnimationFrame(this._rotateRaf)
     if (this._enterTimer !== null) clearTimeout(this._enterTimer)
+    // First, so no scene continuation wakes to touch what is torn down below,
+    // and every promise a caller holds resolves false. The drivers go with it:
+    // every observer, listener and timer they hold. The URL stays as it is.
+    this._detachStoryDrivers()
+    this.story?.destroy()
+    this.story = null
     this.camera?.stop()
     // Before `detach`, which stops it too: a glide holds a frame callback that
     // would otherwise redraw a map that no longer exists.
@@ -5149,7 +6705,14 @@ class ApexMaps extends BaseChart {
       this.renderer.root.removeEventListener('click', this._onSurfaceClick, true)
     }
 
+    // Also clears the timer a copy left fading is held by. Whatever level change
+    // is on its way wakes to `_destroyed` and stops; a climb's owed event is
+    // dropped rather than handed to listeners of a destroyed map.
     this._releaseLevel()
+    this._pendingClimb = null
+    this._levelInFlight = null
+    this._pathRun = null
+    this._layoutRun = null
     // The reveal outlives the call that started it, so unlike the copy it can
     // still be holding marks at a borrowed colour when the map is torn down.
     this._reveal?.destroy()
@@ -5177,6 +6740,7 @@ class ApexMaps extends BaseChart {
       'apexmaps--untokened',
       'apexmaps--design-system',
       'apexmaps--enter',
+      'apexmaps--story-hold',
       'apexmaps--tiles',
       'apexmaps--legend-top',
       'apexmaps--legend-bottom',
@@ -5436,6 +7000,21 @@ function bboxToPolygon([west, south, east, north]: [number, number, number, numb
       ],
     ],
   }
+}
+
+/** `[lambda, phi]` or `[lambda, phi, gamma]` as a full rotation, or null if malformed. */
+function rotationOf(value: unknown): Rotation | null {
+  if (!Array.isArray(value) || value.length < 2 || value.length > 3) return null
+  const rotation: Rotation = [value[0], value[1], value[2] ?? 0]
+  return rotation.every((a) => typeof a === 'number' && Number.isFinite(a)) ? rotation : null
+}
+
+function isLonLatPair(value: unknown): value is LonLat {
+  return (
+    Array.isArray(value) &&
+    value.length === 2 &&
+    value.every((n) => typeof n === 'number' && Number.isFinite(n))
+  )
 }
 
 /** Rotations equal to within a hundredth of a degree, which is invisible. */

@@ -288,6 +288,14 @@
   }
 }
 
+/* A story's marks wait, hidden, for its opening scene to land, and then take
+   the entrance above, so the reader sees the scene arrive rather than the map
+   it starts from. The engine caps the wait. */
+.apexmaps--story-hold .apexmaps-layer-marks,
+.apexmaps--story-hold .apexmaps-layer-symbols {
+  opacity: 0;
+}
+
 /* Everything not selected steps back. A CSS property rather than an attribute, so
    it wins over the series' own opacity attribute and uncovers it again when the
    class goes, with no per-mark bookkeeping. */
@@ -358,6 +366,29 @@
 
 .apexmaps-annotation-text {
   font-variant-numeric: tabular-nums;
+}
+
+/* A story scene shows and hides annotations by fading them. The engine keeps
+   each annotation's nodes from frame to frame, so the transition survives the
+   camera moving underneath it. An entering annotation paints one frame at 0
+   before its class comes off; a leaving one is removed by a timer once the
+   fade has run. The duration is the mark transition time, which the engine
+   already zeroes under reduced motion and past the motion budget. */
+.apexmaps-annotation,
+.apexmaps-annotation-area {
+  transition: opacity var(--apexmaps-anim, 220ms) ease-out;
+}
+
+.apexmaps-annotation--entering,
+.apexmaps-annotation--exiting {
+  opacity: 0;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .apexmaps-annotation,
+  .apexmaps-annotation-area {
+    transition: none;
+  }
 }
 
 .apexmaps-sphere,
@@ -889,6 +920,161 @@
 .apexmaps-zoom-button:disabled {
   opacity: 0.35;
   cursor: default;
+}
+
+/* --- story controls ------------------------------------------------------- */
+
+/* One strip, like the zoom group: the same surface, border, radius and shadow
+   tokens, so dark mode and a family theme reach it with no rules of its own.
+   Centred at the bottom by default, which is where sequence controls are
+   looked for; the corners belong to the zoom controls and the attribution. */
+.apexmaps-story {
+  position: absolute;
+  z-index: 4;
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px;
+  border: 1px solid var(--_apexmaps-border);
+  border-radius: var(--_apexmaps-radius);
+  background: var(--_apexmaps-surface);
+  box-shadow: var(--_apexmaps-shadow);
+  color: var(--_apexmaps-fg);
+  opacity: var(--apexmaps-story-idle-opacity, 0.82);
+  transition: opacity var(--apexmaps-anim, 180ms) ease-out;
+}
+
+.apexmaps-plot:hover .apexmaps-story,
+.apexmaps-story:hover,
+.apexmaps-story:focus-within {
+  opacity: 1;
+}
+
+@media (hover: none) {
+  .apexmaps-story {
+    opacity: 1;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .apexmaps-story {
+    transition: none;
+  }
+}
+
+.apexmaps-story--bottom,
+.apexmaps-story--top {
+  left: 50%;
+  transform: translateX(-50%);
+}
+
+/* Clear of the attribution along the bottom edge, as the bottom-right zoom
+   group is. */
+.apexmaps-story--bottom {
+  bottom: 22px;
+}
+
+.apexmaps-story--top {
+  top: 8px;
+}
+
+.apexmaps-story--top-left {
+  top: 8px;
+  left: 8px;
+}
+
+.apexmaps-story--top-right {
+  top: 8px;
+  right: 8px;
+}
+
+.apexmaps-story--bottom-left {
+  bottom: 8px;
+  left: 8px;
+}
+
+.apexmaps-story--bottom-right {
+  right: 8px;
+  bottom: 22px;
+}
+
+.apexmaps-story-button,
+.apexmaps-story-dot {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0;
+  border: 0;
+  border-radius: calc(var(--_apexmaps-radius) - 2px);
+  background: none;
+  color: inherit;
+  cursor: pointer;
+  -webkit-tap-highlight-color: transparent;
+}
+
+.apexmaps-story-button {
+  width: 28px;
+  height: 28px;
+}
+
+.apexmaps-story-button:hover:not([aria-disabled='true']),
+.apexmaps-story-dot:hover {
+  background: var(--_apexmaps-border);
+}
+
+.apexmaps-story-button:focus-visible,
+.apexmaps-story-dot:focus-visible {
+  outline: 2px solid var(--_apexmaps-focus);
+  outline-offset: -2px;
+}
+
+/* Spent at an end, and it has to look it; still focusable, so a reader who
+   pressed it into this state keeps their place. */
+.apexmaps-story-button[aria-disabled='true'] {
+  opacity: 0.35;
+  cursor: default;
+}
+
+.apexmaps-story-dots {
+  display: flex;
+  align-items: center;
+}
+
+/* A 24px target around an 8px mark: big enough to hit, small enough that a
+   dozen of them stay a strip rather than a toolbar. */
+.apexmaps-story-dot {
+  width: 24px;
+  height: 24px;
+}
+
+.apexmaps-story-dot-mark {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: currentColor;
+  opacity: 0.3;
+  transition:
+    opacity var(--apexmaps-anim, 180ms) ease-out,
+    transform var(--apexmaps-anim, 180ms) ease-out;
+}
+
+.apexmaps-story-dot[aria-current='step'] .apexmaps-story-dot-mark {
+  opacity: 1;
+  transform: scale(1.25);
+}
+
+.apexmaps-story-counter {
+  min-width: 44px;
+  padding: 0 4px;
+  text-align: center;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .apexmaps-story-dot-mark {
+    transition: none;
+  }
 }
 
 /* --- tiles ---------------------------------------------------------------- */

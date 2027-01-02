@@ -150,6 +150,17 @@ export function serializeSvg(
     layer.remove()
   }
 
+  // A story scene fades annotations in and out. The file shows the scene, not a
+  // frame of the fade: one on its way out is already gone from it, and one on
+  // its way in is written at full strength rather than at the 0 its first frame
+  // holds. Also after the style walk, for the same pairing reason.
+  for (const leaving of Array.from(clone.querySelectorAll('.apexmaps-annotation--exiting'))) {
+    leaving.remove()
+  }
+  for (const entering of Array.from(clone.querySelectorAll('.apexmaps-annotation--entering'))) {
+    ;(entering as SVGElement).style.removeProperty('opacity')
+  }
+
   // The land under a point map gives way to the tiles by fading its fill (the
   // stylesheet's `apexmaps--tiles` rule), and the walk above faithfully copied
   // that transparency, or a frame of its fade, onto every base feature. With the

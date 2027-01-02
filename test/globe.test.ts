@@ -667,6 +667,174 @@ describe('camera on a globe', () => {
   })
 })
 
+/**
+ * A rotation as a camera target.
+ *
+ * `rotateTo` is instant, and the only animated turn was the one a `center`
+ * implies on an azimuthal projection, which always keeps the reader's roll. A
+ * view that says how the sphere is turned, roll included, needs the camera to
+ * animate to an exact rotation.
+ */
+describe('camera rotation targets', () => {
+  function runFrames(step = 16) {
+    let now = 0
+    vi.stubGlobal('requestAnimationFrame', ((cb: FrameRequestCallback) =>
+      setTimeout(() => {
+        now += step
+        cb(now)
+      }, 0)) as unknown as typeof requestAnimationFrame)
+  }
+
+  async function facing(center: [number, number], projection = 'orthographic') {
+    runFrames()
+    return renderGlobe({
+      geo: {
+        map: AROUND_THE_WORLD,
+        projection: { name: projection, rotate: [-center[0], -center[1]], clipAngle: 90 },
+        view: { fit: 'world' },
+      },
+    })
+  }
+
+  it('lands exactly on the rotation asked for, and says it landed', async () => {
+    await facing([0, 0])
+    const landed = await map.camera.flyTo({ rotate: [-79, -22, 15] })
+    expect(landed).toBe(true)
+    expect(map.rotation).toEqual([-79, -22, 15])
+  })
+
+  it('turns through the move rather than jumping at the end', async () => {
+    await facing([0, 0])
+    const seen: [number, number, number][] = []
+    map.on('rotate', ({ rotate }) => seen.push([...rotate]))
+    await map.camera.easeTo({ rotate: [-90, 0, 0], duration: 320, ease: 'linear' })
+    expect(seen.length).toBeGreaterThan(10)
+    const midway = seen[Math.floor(seen.length / 2)]
+    expect(midway[0]).toBeLessThan(-20)
+    expect(midway[0]).toBeGreaterThan(-70)
+  })
+
+  it('takes the short way across the antimeridian', async () => {
+    await facing([170, 0])
+    const path: number[] = []
+    map.on('rotate', ({ rotate }) => path.push(rotate[0]))
+    await map.camera.flyTo({ rotate: [170, 0] })
+    expect(map.rotation[0]).toBeCloseTo(170, 9)
+    expect(path.length).toBeGreaterThan(3)
+    // From -170 to 170 is 20 degrees through 180, never through 0.
+    for (const lambda of path) expect(Math.abs(lambda)).toBeGreaterThan(169.5)
+  })
+
+  it('takes the short way from wherever a retarget finds the sphere', async () => {
+    await facing([0, 0])
+    const first = map.camera.flyTo({ rotate: [-120, 0] })
+    for (let i = 0; i < 200 && map.rotation[0] > -40; i++) await flush()
+    expect(map.rotation[0]).toBeLessThan(-30)
+    expect(map.rotation[0]).toBeGreaterThan(-110)
+
+    const from = map.rotation[0]
+    const path: number[] = []
+    map.on('rotate', ({ rotate }) => path.push(rotate[0]))
+    const second = map.camera.flyTo({ rotate: [-20, 0] })
+    expect(await first).toBe(false)
+    expect(await second).toBe(true)
+    expect(map.rotation).toEqual([-20, 0, 0])
+    // Straight back from where it was interrupted, never out past it.
+    for (const lambda of path) {
+      expect(lambda).toBeGreaterThanOrEqual(from - 1e-6)
+      expect(lambda).toBeLessThanOrEqual(-20 + 1e-6)
+    }
+  })
+
+  it('paces a roll alone by how far it rolls, though the facing point moves nowhere', async () => {
+    await facing([30, 10])
+    const framesFor = async (gamma: number) => {
+      map.rotateTo([-30, -10, 0])
+      let frames = 0
+      const count = () => frames++
+      map.on('rotate', count)
+      await map.camera.flyTo({ rotate: [-30, -10, gamma] })
+      map.off('rotate', count)
+      expect(map.rotation).toEqual([-30, -10, gamma])
+      return frames
+    }
+    // A nudge runs at the floor every move has. A roll most of the way round
+    // takes several times longer, where counting only the facing point, which
+    // never moves, would run both at the floor.
+    const nudge = await framesFor(10)
+    const large = await framesFor(150)
+    expect(large).toBeGreaterThan(nudge * 2.5)
+  })
+
+  it('takes only the roll from rotate when a centre decides the facing', async () => {
+    await facing([-53, -10])
+    await map.camera.flyTo({ center: [79, 22], rotate: [5, 5, 30] })
+    expect(map.rotation[0]).toBeCloseTo(-79, 9)
+    expect(map.rotation[1]).toBeCloseTo(-22, 9)
+    expect(map.rotation[2]).toBeCloseTo(30, 9)
+    // And the place is in the middle of the plot under that roll.
+    const [sx, sy] = map.viewport.lonLatToScreen([79, 22])
+    expect(sx).toBeCloseTo(200, 6)
+    expect(sy).toBeCloseTo(200, 6)
+  })
+
+  it('keeps the roll a centre move finds when no rotate is given', async () => {
+    runFrames()
+    await renderGlobe({
+      geo: {
+        map: AROUND_THE_WORLD,
+        projection: { name: 'orthographic', rotate: [0, 0, 25], clipAngle: 90 },
+        view: { fit: 'world' },
+      },
+    })
+    await map.camera.flyTo({ center: [79, 22] })
+    expect(map.rotation[2]).toBeCloseTo(25, 9)
+  })
+
+  it('jumps to a rotation as well as flying to it', async () => {
+    await facing([0, 0])
+    map.camera.jumpTo({ rotate: [40, -20, 10], zoom: 2 })
+    expect(map.rotation).toEqual([40, -20, 10])
+    expect(map.viewport.camera.k).toBe(2)
+  })
+
+  it('does not reproject when the sphere is already turned as asked', async () => {
+    await facing([0, 0])
+    const seen: unknown[] = []
+    map.on('rotate', (payload) => seen.push(payload))
+    expect(await map.camera.flyTo({ rotate: [0, 0, 0], zoom: 2 })).toBe(true)
+    expect(seen).toEqual([])
+    expect(map.viewport.camera.k).toBeCloseTo(2, 9)
+  })
+
+  it('ignores a rotation on a projection that cannot turn, and says nothing landed', async () => {
+    runFrames()
+    map = new ApexMaps(el, {
+      chart: { width: 400, height: 300 },
+      geo: { map: AROUND_THE_WORLD, projection: 'albersUsa' },
+      debug: { enabled: false },
+    })
+    await map.render()
+    expect(await map.camera.flyTo({ rotate: [30, 0] })).toBe(false)
+    expect(map.rotation).toEqual([0, 0, 0])
+  })
+
+  it('turns a flat projection that can rotate, and frames against the turned plane', async () => {
+    runFrames()
+    map = new ApexMaps(el, {
+      chart: { width: 400, height: 300 },
+      geo: { map: AROUND_THE_WORLD, projection: 'equirectangular' },
+      debug: { enabled: false },
+    })
+    await map.render()
+    await map.camera.flyTo({ rotate: [-90, 0], center: [90, 0], zoom: 2 })
+    expect(map.rotation).toEqual([-90, 0, 0])
+    const [sx, sy] = map.viewport.lonLatToScreen([90, 0])
+    expect(sx).toBeCloseTo(200, 6)
+    expect(sy).toBeCloseTo(150, 6)
+  })
+})
+
 /** Angular distance in degrees, for asserting on the shape of a path. */
 function greatCircle([lon0, lat0], [lon1, lat1]) {
   const r = Math.PI / 180

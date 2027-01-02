@@ -188,6 +188,77 @@ describe('screen-space marks', () => {
   })
 })
 
+describe('annotation layout', () => {
+  /** Node creations while `run` runs, the other half of what a frame costs. */
+  function countCreations(run: () => void): number {
+    let created = 0
+    const original = document.createElementNS
+    document.createElementNS = function patched(this: Document, ...args: unknown[]) {
+      created++
+      return (original as (...a: unknown[]) => Element).apply(this, args)
+    } as typeof document.createElementNS
+    try {
+      run()
+    } finally {
+      document.createElementNS = original
+    }
+    return created
+  }
+
+  const annotations = (count: number) => ({
+    points: Array.from({ length: count }, (_, i) => ({
+      at: [-70 + (i % 10) * 14, -30 + Math.floor(i / 10) * 14],
+      label: `Note ${i}`,
+      marker: {},
+      connector: true,
+    })),
+    areas: [{ bounds: [-60, -20, -40, 0], label: 'Area' }],
+  })
+
+  it('moves what is on screen: no nodes made, no path data, only coordinates', async () => {
+    // Annotations lay out on every camera frame. Rebuilding them there is what
+    // made a fade impossible and a frame O(annotations) in node creation; now a
+    // frame writes each chip's coordinates and nothing else.
+    const instance = await render(200, { annotations: annotations(30) })
+    const drawn = el.querySelectorAll('g.apexmaps-annotation').length
+    expect(drawn).toBe(31)
+    instance.camera!.panBy(10, 5)
+
+    let writes = { total: 0, byAttribute: {} as Record<string, number> }
+    const created = countCreations(() => {
+      writes = countAttributeWrites(() => instance.annotations!.layout())
+    })
+
+    expect(created).toBe(0)
+    expect(writes.byAttribute.d ?? 0).toBe(0)
+    expect(Object.keys(writes.byAttribute).sort()).toEqual(
+      ['transform', 'x', 'x1', 'x2', 'y', 'y1', 'y2'].filter((a) => writes.byAttribute[a]),
+    )
+    // Per point: the marker's transform, the connector's four ends, the chip's
+    // corner, the text's anchor and its line. The area's chip has no marker or
+    // connector, and the area itself is in world space and is not touched.
+    expect(writes.total).toBe(30 * 10 + 5)
+  })
+
+  it('costs the same per frame at 50 features as at 2,000', async () => {
+    const small = await render(50, { annotations: annotations(20) })
+    small.camera!.panBy(10, 5)
+    const smallWrites = countAttributeWrites(() => small.annotations!.layout())
+    small.destroy()
+
+    const large = await render(2000, { annotations: annotations(20) })
+    large.camera!.panBy(10, 5)
+    const largeWrites = countAttributeWrites(() => large.annotations!.layout())
+    expect(largeWrites.total).toBe(smallWrites.total)
+  })
+
+  it('writes nothing for a frame that did not move the camera', async () => {
+    const instance = await render(100, { annotations: annotations(20) })
+    instance.annotations!.layout()
+    expect(countAttributeWrites(() => instance.annotations!.layout()).total).toBe(0)
+  })
+})
+
 describe('label layout', () => {
   it('culls by projected area before doing per-label work', async () => {
     // 900 features on an 800x500 canvas: every label cannot fit, and the ones that

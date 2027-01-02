@@ -427,6 +427,72 @@ describe('drilldown', () => {
     for (const path of paths) expect(path.hasAttribute('stroke-opacity')).toBe(false)
   })
 
+  describe('new data arriving mid-ripple', () => {
+    const fillOf = (key) =>
+      el.querySelector(`path.apexmaps-feature[data-key="${key}"]`).getAttribute('fill')
+    const withLosAngeles = (value) =>
+      BOTH_LEVELS.map((row) => (row.key === '06037' ? { ...row, value } : row))
+
+    // The documented pattern is to fetch a level's rows in the `drilldown`
+    // handler, and a fast response lands while the ripple is still running. The
+    // ripple held each mark's fill from when it seeded, so releasing a band wrote
+    // that old colour back over the new one.
+    it('keeps the fills updateSeries drew', async () => {
+      await render()
+      await map.drillTo('CA')
+      expect(seeded().length).toBeGreaterThan(0)
+      const before = fillOf('06037')
+
+      map.updateSeries([{ name: 'Sales', joinBy: { data: 'key' }, data: withLosAngeles(1) }])
+      const drawn = fillOf('06037')
+      expect(drawn).not.toBe(before)
+
+      await wait(320)
+      expect(fillOf('06037')).toBe(drawn)
+      expect(seeded()).toEqual([])
+    })
+
+    it('keeps the fills updateOptions drew', async () => {
+      await render()
+      await map.drillTo('CA')
+      expect(seeded().length).toBeGreaterThan(0)
+      const before = fillOf('06037')
+
+      await map.updateOptions({
+        series: [
+          {
+            name: 'Sales',
+            joinBy: { data: 'key' },
+            data: withLosAngeles(1),
+            drilldown: { map: 'test/counties' },
+          },
+        ],
+      })
+      const drawn = fillOf('06037')
+      expect(drawn).not.toBe(before)
+
+      await wait(320)
+      expect(fillOf('06037')).toBe(drawn)
+      expect(seeded()).toEqual([])
+    })
+
+    it('keeps the fills a legend toggle drew', async () => {
+      await render()
+      await map.drillTo('CA')
+      expect(seeded().length).toBeGreaterThan(0)
+      const legendItems = [...el.querySelectorAll('.apexmaps-legend-item')]
+      expect(legendItems.length).toBeGreaterThan(0)
+      const before = featurePaths().map((p) => p.getAttribute('fill'))
+
+      for (const item of legendItems) item.click()
+      const drawn = featurePaths().map((p) => p.getAttribute('fill'))
+      expect(drawn).not.toEqual(before)
+
+      await wait(320)
+      expect(featurePaths().map((p) => p.getAttribute('fill'))).toEqual(drawn)
+    })
+  })
+
   it('cuts straight to the child level when asked not to animate', async () => {
     await render({
       series: [

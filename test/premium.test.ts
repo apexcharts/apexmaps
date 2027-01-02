@@ -135,6 +135,7 @@ const ACTIVATES: Partial<Record<PremiumFeature, Record<string, unknown>>> = {
   routes: {
     series: [{ type: 'arc', data: [{ from: [0, 0], to: [8, 8] }] }],
   },
+  // The alias from before the story engine: still gated on its own.
   story: { chart: { context: 'story' } },
   // Configuring a url is using it, whether or not a tile is in view yet.
   tiles: {
@@ -234,6 +235,86 @@ describe('premium gating', () => {
       map.destroy()
     })
   }
+
+  describe('a story', () => {
+    const SCENES = { story: { scenes: [{ id: 'a' }, { id: 'b' }] } }
+    const used = (map: ApexMaps) =>
+      (map as unknown as { _premiumUsed: Set<PremiumFeature> })._premiumUsed
+
+    it('watermarks a story with scenes', async () => {
+      expect(await watermarked(SCENES)).toBe(true)
+    })
+
+    it('does not watermark a story with no scenes', async () => {
+      expect(await watermarked({ story: { scenes: [] } })).toBe(false)
+    })
+
+    it('clears the watermark when the story is removed', async () => {
+      const map = new ApexMaps(el, { ...BASE, ...SCENES } as never)
+      await map.render()
+      expect(el.querySelector(WATERMARK)).not.toBeNull()
+      expect(used(map).has('story')).toBe(true)
+
+      await map.updateOptions({ story: undefined })
+      expect(el.querySelector(WATERMARK)).toBeNull()
+      expect(used(map).size).toBe(0)
+      map.destroy()
+    })
+
+    it('counts a licensed series type in any scene from the first scene on', async () => {
+      const map = new ApexMaps(el, {
+        ...BASE,
+        story: {
+          scenes: [
+            { id: 'a' },
+            { id: 'b', series: [{ type: 'arc', data: [{ from: [0, 0], to: [8, 8] }] }] },
+          ],
+        },
+      } as never)
+      await map.render()
+      expect(map.story!.index).toBe(0)
+      expect(used(map).has('routes')).toBe(true)
+      map.destroy()
+    })
+
+    it('keeps counting the configured series while a scene draws others', async () => {
+      const map = new ApexMaps(el, {
+        ...BASE,
+        series: [...BASE.series, { type: 'arc', data: [{ from: [0, 0], to: [8, 8] }] }],
+        story: { scenes: [{ id: 'a', series: BASE.series }, { id: 'b' }] },
+      } as never)
+      await map.render()
+      await new Promise((done) => setTimeout(done, 0))
+      expect(map.series.some((s) => s.kind !== 'features')).toBe(false)
+      // Recomputed while the scene's series are the ones drawn.
+      await map.updateOptions({ legend: { show: true } })
+      expect(used(map).has('routes')).toBe(true)
+      map.destroy()
+    })
+
+    it('counts a grid layout in any scene from the first scene on', () => {
+      // Read from the options alone, so no geometry has to load to answer it.
+      const map = new ApexMaps(el, {
+        ...BASE,
+        geo: { map: 'us' },
+        story: { scenes: [{ id: 'a' }, { id: 'b', layout: 'hex' }] },
+      } as never)
+      const gates = (map as unknown as { _configPremium(): PremiumFeature[] })._configPremium()
+      expect(gates).toContain('gridLayout')
+      expect(gates).toContain('story')
+      map.destroy()
+    })
+
+    it('does not count a layout the map cannot draw', () => {
+      const map = new ApexMaps(el, {
+        ...BASE,
+        story: { scenes: [{ id: 'a' }, { id: 'b', layout: 'hex' }] },
+      } as never)
+      const gates = (map as unknown as { _configPremium(): PremiumFeature[] })._configPremium()
+      expect(gates).not.toContain('gridLayout')
+      map.destroy()
+    })
+  })
 
   it('has a live gate, or a declared reason, for every premium feature', () => {
     const covered = new Set([...Object.keys(ACTIVATES), ...UNBUILT])
