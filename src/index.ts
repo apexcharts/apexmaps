@@ -121,3 +121,4 @@ export type {
 } from './geo/HexLayout'
 export type { Palette, PaletteKind } from './scales/Palettes'
 export type { JoinResult, JoinSuggestion } from './data/Join'
+export type { ApexMapsModule, ModuleName } from './modules/contract'

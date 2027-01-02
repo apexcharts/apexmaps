@@ -34,6 +34,70 @@ export default [
     },
   },
   {
+    // The opt-in module folders carry no core code at runtime: a module imports
+    // its own files, the shared contract and the generated release, and
+    // reaches everything else through the host its map hands it. Type imports
+    // are free (they are erased). The rollup `boundary` plugin enforces the
+    // same rule on the bundles. `src/story/**` joins this once the story code
+    // stops importing the core at runtime.
+    files: ['src/elevation/**/*.ts'],
+    rules: {
+      '@typescript-eslint/no-restricted-imports': [
+        'error',
+        {
+          patterns: [
+            {
+              group: [
+                '../*',
+                '!../modules',
+                '../modules/*',
+                '!../modules/contract',
+                '!../release.generated',
+              ],
+              allowTypeImports: true,
+              message:
+                'A module imports only its own files; reach the core through the host (see modules/hosts.ts).',
+            },
+            {
+              group: ['d3-*', 'apex-commons', 'apex-commons/*', 'topojson-client'],
+              allowTypeImports: true,
+              message:
+                'A module imports only its own files; reach the core through the host (see modules/hosts.ts).',
+            },
+          ],
+        },
+      ],
+    },
+  },
+  {
+    // The core reaches module code only through the runtime a module hands
+    // back (modules/hosts.ts), never by importing it. `**/story/*` joins this
+    // once the core stops importing the story files at runtime.
+    files: ['src/**/*.ts'],
+    ignores: ['src/story/**', 'src/elevation/**', 'src/story*.ts', 'src/elevation*.ts'],
+    rules: {
+      '@typescript-eslint/no-restricted-imports': [
+        'error',
+        {
+          patterns: [
+            {
+              group: ['**/elevation/*'],
+              allowTypeImports: true,
+              message: 'The core reaches module code only through its runtime (modules/hosts.ts).',
+            },
+            {
+              // The entry files, as a regex: a `group` entry `./story` would
+              // also match everything under the `./story/` folder.
+              regex: '^\\./(story|elevation)(\\.global)?$',
+              allowTypeImports: true,
+              message: 'The core reaches module code only through its runtime (modules/hosts.ts).',
+            },
+          ],
+        },
+      ],
+    },
+  },
+  {
     // `**/dist/**` rather than `dist/**`: the wrappers build into their own dist,
     // and linting a minified bundle reports a hundred things about terser's output.
     // `src/release.generated.ts` is written by scripts/write-release.mjs, whose

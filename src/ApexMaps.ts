@@ -188,6 +188,13 @@ import { DeepLink } from './story/DeepLink'
 import { StoryControls } from './components/StoryControls'
 import type { StoryControlsState } from './components/StoryControls'
 import type { SceneTrigger } from './types'
+import { installModule } from './modules/contract'
+import type { ApexMapsModule, ModuleName } from './modules/contract'
+import { findModule, isModule, moduleNote } from './modules/registry'
+import type { ElevationRuntime, StoryRuntime } from './modules/hosts'
+
+/** The opt-in modules a map looks for, in the order it attaches them. */
+const MODULE_NAMES: readonly ModuleName[] = ['story', 'elevation']
 
 /** Written with `RELEASE` by `npm version` (scripts/write-release.mjs), never by hand. */
 const VERSION: string = RELEASE.version
@@ -282,7 +289,7 @@ const TOUCH_EVENTS = ['pointerdown', 'pointermove', 'pointerup', 'pointercancel'
 type ScreenRect = [ScreenPoint, ScreenPoint]
 
 /** Anything the renderer can draw. */
-type AnySeries =
+export type AnySeries =
   | ChoroplethSeries
   | BubbleSeries
   | ArcSeries
@@ -556,6 +563,17 @@ class ApexMaps extends BaseChart {
   /** Releases this map's use of the injected stylesheet. */
   private _releaseCss: (() => void) | null = null
 
+  /** The story module's runtime on this map, once attached (never swapped or dropped). */
+  private _storyRuntime: StoryRuntime | null = null
+  /** The elevation module's runtime on this map, once attached (never swapped or dropped). */
+  private _elevationRuntime: ElevationRuntime | null = null
+  /** The modules this map found on its own contract, by name. */
+  private readonly _attached = new Map<ModuleName, ApexMapsModule<ModuleName, any, any>>()
+  /** Modules found on an incompatible contract, for `_warnModules`. */
+  private readonly _moduleMismatch = new Map<ModuleName, ApexMapsModule<ModuleName, any, any>>()
+  /** Releases this map's use of each module stylesheet, by module: one use per module per map. */
+  private readonly _moduleCss = new Map<ModuleName, () => void>()
+
   /**
    * The OS colour scheme, for `theme.mode: 'auto'`, which re-themes the map when
    * the OS switches. Made while the mode is `'auto'` and disposed when it is
@@ -807,6 +825,7 @@ class ApexMaps extends BaseChart {
     this._onSurfaceClick = this._handleSurfaceClick.bind(this)
     this._onTouchPointer = this._handleTouchPointer.bind(this)
 
+    this._syncModules()
     const stories = this._storyResolution()
     if (stories.states.length) this.story = new Story(this._storyHost(), stories)
 
@@ -836,6 +855,7 @@ class ApexMaps extends BaseChart {
     if (this._destroyed) return this
     const call = ++this._renderCall
 
+    this._syncModules()
     this._mountShell()
     this._measure()
 
@@ -881,6 +901,9 @@ class ApexMaps extends BaseChart {
     // DOM, attach interaction and a ResizeObserver into a container that
     // destroy() has already cleaned, with nothing left to ever clean them again.
     if (this._destroyed) return this
+    // A module whose script tag finished while the geometry was on its way
+    // (an async or deferred tag, a slow URL) is used by this first draw.
+    this._syncModules()
 
     this.mapId = resolved.id
     this.mapMeta = resolved.meta ?? (resolved.id ? mapMeta(resolved.id) : undefined)
@@ -1513,6 +1536,8 @@ class ApexMaps extends BaseChart {
     // or its shadow root, which a head stylesheet never reaches), once per
     // root. The last map destroyed in that root removes it.
     if (!this._releaseCss) this._releaseCss = injectStyle(this.element, 'apexmaps-styles', css)
+    // Each module's sheet follows the core sheet, in the same root.
+    for (const [name, module] of this._attached) this._injectModuleCss(name, module)
     this.element.classList.add('apexmaps')
     this._applyTheme()
     this._applyStateVars()
@@ -5789,6 +5814,10 @@ class ApexMaps extends BaseChart {
     { redrawGeometry }: { redrawGeometry?: boolean } = {},
   ): Promise<this> {
     if (this._destroyed) return this
+    // A module registered since the last pass is used from this update on. No
+    // geometry redraw is forced for it: the series are rebuilt and redrawn by
+    // every options change, and a forced one would reseed a Dorling layout.
+    this._syncModules()
     const previous = this.config
     // Read before anything changes: whether the reader was still on the scene
     // as it landed, and which resolution of the story was in force.
@@ -7569,6 +7598,51 @@ class ApexMaps extends BaseChart {
         'interaction.zoom.wheel is on in a scroll story, so the wheel over the pinned map zooms it instead of scrolling the story on.',
       )
     }
+    this._warnModules()
+  }
+
+  /**
+   * Say which registered modules this map cannot use because they were built
+   * for another contract. The map draws as if they were missing.
+   */
+  private _warnModules(): void {
+    for (const module of this._moduleMismatch.values()) {
+      this.warnings.push(moduleNote({ kind: 'mismatch', module, core: VERSION }))
+    }
+  }
+
+  /**
+   * Look for opt-in modules registered since the last pass and attach them to
+   * this map. A map never swaps or drops a module once attached. Reads only
+   * the `globalThis` slot, so it is safe under SSR. Returns true when it
+   * attached a module on this call (for tests).
+   */
+  private _syncModules(): boolean {
+    let attached = false
+    for (const name of MODULE_NAMES) {
+      if (this._attached.has(name)) continue
+      const found = findModule(name)
+      if (!found) continue
+      if ('mismatch' in found) {
+        this._moduleMismatch.set(name, found.mismatch)
+        continue
+      }
+      this._moduleMismatch.delete(name)
+      this._attached.set(name, found.module)
+      attached = true
+      // Mounted already: the sheet goes in now, else `_mountShell` adds it.
+      if (this._releaseCss) this._injectModuleCss(name, found.module)
+    }
+    return attached
+  }
+
+  /** Add a module's sheet after the core sheet in this map's root: one use per module per map. */
+  private _injectModuleCss(name: ModuleName, module: ApexMapsModule<ModuleName, any, any>): void {
+    if (this._moduleCss.has(name)) return
+    const release = injectStyle(this.element, `apexmaps-styles-${name}`, module.css, {
+      after: 'apexmaps-styles',
+    })
+    this._moduleCss.set(name, release)
   }
 
   /**
@@ -8350,6 +8424,8 @@ class ApexMaps extends BaseChart {
     this._destroyed = true
     this._releaseCss?.()
     this._releaseCss = null
+    for (const release of this._moduleCss.values()) release()
+    this._moduleCss.clear()
     this._os?.dispose()
     this._os = null
     if (this._themeFont !== null && this.element.style.fontFamily === this._themeFont) {
@@ -8466,6 +8542,23 @@ class ApexMaps extends BaseChart {
   static setLicense(key: string): typeof ApexMaps {
     LicenseManager.setLicense(key)
     for (const entry of GLOBAL.instances) entry.instance?._evaluateLicense?.()
+    return ApexMaps
+  }
+
+  /**
+   * Register opt-in modules: `ApexMaps.use(story)`, `ApexMaps.use(story, elevation)`.
+   * Maps created after this call use them; a map rendered earlier picks them up
+   * on its next `updateOptions()`. Registering the same module twice does nothing.
+   */
+  static use(...modules: ApexMapsModule<ModuleName, any, any>[]): typeof ApexMaps {
+    for (const module of modules) {
+      if (isModule(module)) installModule(module)
+      else
+        console.warn(
+          "ApexMaps.use: expected a module such as `story` from 'apexmaps/story' or " +
+            "`elevation` from 'apexmaps/elevation'; ignored.",
+        )
+    }
     return ApexMaps
   }
 

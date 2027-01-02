@@ -24,6 +24,14 @@ export default defineConfig({
         replacement: fileURLToPath(new URL('./src/index.ts', import.meta.url)),
       },
       {
+        find: /^apexmaps\/story$/,
+        replacement: fileURLToPath(new URL('./src/story.ts', import.meta.url)),
+      },
+      {
+        find: /^apexmaps\/elevation$/,
+        replacement: fileURLToPath(new URL('./src/elevation.ts', import.meta.url)),
+      },
+      {
         find: /^apexmaps\/wrappers$/,
         replacement: fileURLToPath(new URL('./src/wrappers/index.ts', import.meta.url)),
       },
@@ -37,10 +45,21 @@ export default defineConfig({
         // class in the process. When the dist is missing the alias points at a
         // module that throws instructions instead of a resolution error.
         find: /^ngx-apexmaps$/,
-        replacement: existsSync(new URL('./wrappers/angular/dist/fesm2022/ngx-apexmaps.mjs', import.meta.url))
-          ? fileURLToPath(new URL('./wrappers/angular/dist/fesm2022/ngx-apexmaps.mjs', import.meta.url))
+        replacement: existsSync(
+          new URL('./wrappers/angular/dist/fesm2022/ngx-apexmaps.mjs', import.meta.url),
+        )
+          ? fileURLToPath(
+              new URL('./wrappers/angular/dist/fesm2022/ngx-apexmaps.mjs', import.meta.url),
+            )
           : fileURLToPath(new URL('./wrappers/angular/test/not-built.ts', import.meta.url)),
       },
     ],
+  },
+  test: {
+    // Registers `apexmaps/story` and `apexmaps/elevation` for every test file, as
+    // an app would at start-up. Explicit on purpose: the features live in
+    // opt-in modules, and tests of the core without them reset the slot
+    // themselves (see test/modules.test.ts).
+    setupFiles: ['./test/setup/modules.ts'],
   },
 })

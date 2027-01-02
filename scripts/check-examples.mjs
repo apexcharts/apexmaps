@@ -62,9 +62,13 @@ if (!playwright) {
   process.exit(0)
 }
 
-if (!existsSync(join(ROOT, 'dist', 'apexmaps.min.js'))) {
-  console.error('\n  dist/apexmaps.min.js is missing. Run `npm run build` first.\n')
-  process.exit(1)
+// The opt-in modules too: a page that loads one would draw without it, and
+// the module note below would say so, but a missing build is the real cause.
+for (const file of ['apexmaps.min.js', 'apexmaps.story.min.js', 'apexmaps.elevation.min.js']) {
+  if (!existsSync(join(ROOT, 'dist', file))) {
+    console.error(`\n  dist/${file} is missing. Run \`npm run build\` first.\n`)
+    process.exit(1)
+  }
 }
 
 const pages = readdirSync(EXAMPLES)
@@ -118,6 +122,11 @@ for (const file of pages) {
             features: map.geo ? map.geo.features.length : 0,
             marks,
             warnings: map.warnings.slice(0, 3),
+            // Every module note, not only the first three warnings: a page that
+            // uses a module must load it, from the same release.
+            moduleNotes: map.warnings.filter((w) =>
+              /is not registered|built for module contract/.test(w),
+            ),
           }
         }),
       }
@@ -129,6 +138,7 @@ for (const file of pages) {
       if (!map.rendered) problems.push(`${map.name}: never finished rendering`)
       // The failure this check exists for: a demo that looks healthy and is blank.
       else if (map.marks === 0) problems.push(`${map.name}: rendered 0 marks`)
+      for (const note of map.moduleNotes) problems.push(`${map.name}: ${note}`)
     }
 
     const summary = result.maps.map((m) => `${m.name} ${m.marks}/${m.features}`).join(', ')

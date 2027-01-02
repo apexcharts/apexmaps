@@ -6,6 +6,12 @@
  * crosses the budget, and prints the numbers either way so a creeping trend is
  * visible in the logs long before the hard limit is.
  *
+ * The opt-in modules (`apexmaps/story`, `apexmaps/elevation`) have budgets of
+ * their own, each its measured size plus headroom. A module budget that fails
+ * means core code leaked into the module (the boundary plugin in
+ * rollup.config.js should have caught it) or the module grew: either is a
+ * recorded decision.
+ *
  * Usage: `npm run check:size` (after `npm run build`)
  */
 
@@ -23,6 +29,17 @@ const BUDGET = 150 * 1024
  */
 const ADDON_BUDGET = 3 * 1024
 
+/*
+ * Module budgets follow one rule: the largest of the three formats measured,
+ * plus 0.5 kB, rounded up to the next 0.5 kB.
+ */
+
+/** Story module: measured 0.3 kB gzipped on 2027-01-02 (min.js; a stub that only registers). */
+const STORY_BUDGET = 1 * 1024
+
+/** Elevation module: measured 0.3 kB gzipped on 2027-01-02 (min.js; a stub that only registers). */
+const ELEVATION_BUDGET = 1 * 1024
+
 const BUNDLES = [
   ['apexmaps.min.js', BUDGET],
   ['apexmaps.esm.js', BUDGET],
@@ -30,7 +47,16 @@ const BUNDLES = [
   ['apexmaps.ignite-ui.min.js', ADDON_BUDGET],
   ['apexmaps.ignite-ui.esm.js', ADDON_BUDGET],
   ['apexmaps.ignite-ui.cjs', ADDON_BUDGET],
+  ['apexmaps.story.min.js', STORY_BUDGET],
+  ['apexmaps.story.esm.js', STORY_BUDGET],
+  ['apexmaps.story.cjs', STORY_BUDGET],
+  ['apexmaps.elevation.min.js', ELEVATION_BUDGET],
+  ['apexmaps.elevation.esm.js', ELEVATION_BUDGET],
+  ['apexmaps.elevation.cjs', ELEVATION_BUDGET],
 ]
+
+/** A budget in kB, with a decimal only when it has one. */
+const kB = (bytes) => String(Math.round((bytes / 1024) * 10) / 10)
 
 let failed = false
 console.log('')
@@ -48,7 +74,20 @@ for (const [file, budget] of BUNDLES) {
   console.log(
     `  ${file.padEnd(26)} ${(raw.length / 1024).toFixed(1).padStart(7)} kB raw` +
       `  ${(gz / 1024).toFixed(1).padStart(6)} kB gzipped` +
-      `  ${over ? 'OVER' : 'ok'} (budget ${(budget / 1024).toFixed(0)} kB)`,
+      `  ${over ? 'OVER' : 'ok'} (budget ${kB(budget)} kB)`,
+  )
+}
+
+// What a page that loads everything pays, each file gzipped on its own. No
+// budget: the line keeps the total visible as the modules grow.
+const FULL = ['apexmaps.esm.js', 'apexmaps.story.esm.js', 'apexmaps.elevation.esm.js']
+if (FULL.every((file) => existsSync(join(ROOT, 'dist', file)))) {
+  const sizes = FULL.map(
+    (file) => gzipSync(readFileSync(join(ROOT, 'dist', file)), { level: 9 }).length,
+  )
+  const total = sizes.reduce((a, b) => a + b, 0)
+  console.log(
+    `  core + story + elevation (esm): ${sizes.map((n) => (n / 1024).toFixed(1)).join(' + ')} = ${(total / 1024).toFixed(1)} kB gzipped`,
   )
 }
 console.log('')
