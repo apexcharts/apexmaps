@@ -23,6 +23,8 @@ export const DEFAULT_LOCALE: ResolvedLocale = {
   dataTable: { caption: 'Map data', area: 'Area', item: 'Item', value: 'Value' },
   noData: 'No data',
   sizeLegend: 'Circle sizes: {sizes}',
+  heightLegend: 'Column heights: {heights}',
+  spikeLegend: 'Spike heights: {heights}',
   drilldown: {
     announce: 'Showing {count} {level}.',
     announceIn: 'Showing {count} {level} in {where}. Press Escape to go back.',

@@ -86,6 +86,7 @@ export class Tooltip {
     series,
     format,
     noData = 'No data',
+    height,
   }: {
     feature: { key?: string; name?: string }
     value: number | null
@@ -94,6 +95,11 @@ export class Tooltip {
     format?: (v: number) => string
     /** `locale.noData`, for a series with no scale to carry its own label. */
     noData?: string
+    /**
+     * A line for what the mark's height shows, when it is a measure of its own.
+     * A null value says so in the same words a missing value does.
+     */
+    height?: { label: string; value: number | null }
   }): string {
     const title = Tooltip.defaultTitle(feature)
     const seriesName = series?.config?.name
@@ -113,12 +119,23 @@ export class Tooltip {
         `<span class="apexmaps-tooltip-value">${escapeHtml(formatted)}</span>` +
         `</div>`,
     )
+    if (height) {
+      const shown = height.value == null ? noData : Tooltip.defaultValue(height.value, format)
+      rows.push(
+        `<div class="apexmaps-tooltip-row apexmaps-tooltip-height">` +
+          `<span class="apexmaps-tooltip-label">${escapeHtml(height.label)}</span>` +
+          `<span class="apexmaps-tooltip-value">${escapeHtml(shown)}</span>` +
+          `</div>`,
+      )
+    }
 
     // Surface the raw datum's other numeric fields, which saves a round trip to
-    // the console when the value looks wrong.
+    // the console when the value looks wrong. The height's own field is skipped
+    // when it has a line of its own above.
     if (datum && typeof datum === 'object') {
       const extras = Object.entries(datum as Record<string, unknown>)
         .filter(([k, v]) => k !== 'value' && (typeof v === 'number' || typeof v === 'string'))
+        .filter(([k]) => k !== height?.label)
         .slice(0, 3)
       for (const [k, v] of extras) {
         rows.push(

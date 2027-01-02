@@ -245,6 +245,7 @@ export class A11y {
     classDescription,
     noDataCount = 0,
     unit = ['area', 'areas'],
+    height,
   }: {
     type: string
     /** How many of `unit` the map shows. */
@@ -259,6 +260,11 @@ export class A11y {
      * points or routes, where the regions under them are only a basemap.
      */
     unit?: [string, string]
+    /**
+     * What the marks' heights show, when they stand up off the map: a second
+     * encoding a screen-reader user should hear about as well as the colours.
+     */
+    height?: { name: string; domain: [number, number]; tallest: { name: string; value: number }[] }
   }): string {
     const parts: string[] = []
     parts.push(`${type} map of ${featureCount} ${featureCount === 1 ? unit[0] : unit[1]}`)
@@ -275,6 +281,14 @@ export class A11y {
     if (noDataCount > 0) {
       parts.push(
         `${noDataCount} ${noDataCount === 1 ? `${unit[0]} has` : `${unit[1]} have`} no data`,
+      )
+    }
+    if (height && Number.isFinite(height.domain[0]) && Number.isFinite(height.domain[1])) {
+      const tallest = height.tallest.length
+        ? `; tallest: ${height.tallest.map((e) => `${e.name} at ${formatValue(e.value)}`).join(', ')}`
+        : ''
+      parts.push(
+        `height shows ${height.name}, from ${formatValue(height.domain[0])} to ${formatValue(height.domain[1])}${tallest}`,
       )
     }
     // Each part is a sentence, so each one starts with a capital. Joining raw gave

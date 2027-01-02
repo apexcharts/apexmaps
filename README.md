@@ -33,7 +33,7 @@ classification, legend, label or tooltip configuration: the defaults are meant t
 
 | Area | Detail |
 |---|---|
-| Series | `choropleth`, `pixel` (a choropleth drawn as a lattice of dots, squares, hexagons or diamonds, fixed to the ground or to the screen)&nbsp;†, `bubble` (proportional symbols), `marker` (seven shapes, categorical colour, clustering&nbsp;†), `hexbin` (point density on a hexagonal lattice, count/sum/mean/min/max, refining with the zoom)&nbsp;†, `arc` (great-circle connections, travelling `flow` beads)&nbsp;†, `line` (routes through given vertices)&nbsp;†, plus an automatic basemap whenever no feature series is present |
+| Series | `choropleth`, `pixel` (a choropleth drawn as a lattice of dots, squares, hexagons or diamonds, fixed to the ground or to the screen)&nbsp;†, `bubble` (proportional symbols), `spike` (a value as a spike's length, standing up the screen or radially off a globe&nbsp;†), `marker` (seven shapes, categorical colour, clustering&nbsp;†), `hexbin` (point density on a hexagonal lattice, count/sum/mean/min/max, refining with the zoom)&nbsp;†, `arc` (great-circle connections, travelling `flow` beads)&nbsp;†, `line` (routes through given vertices)&nbsp;†, plus an automatic basemap whenever no feature series is present |
 | Projections | 13 core projections with aliases (`equalEarth` default, `webMercator`, `epsg:3857`, `albersUsa`, `orthographic`, conics, azimuthals), spec objects with `rotate` / `parallels` / `clipAngle`, and `ApexMaps.registerProjection()`&nbsp;† for the rest of `d3-geo-projection` |
 | Geometry | 26 built-in packs: world countries and land, US states and counties, EU NUTS 0-3, and admin-1 for 15 more countries. Lazy, one request per pack, provenance and attribution attached |
 | Layouts | `layout: 'hex'` redraws a region set as a hex tile map (honeycomb, tilegram): one equal cell per region, keyed the way the boundary pack is keyed, so the same data and the same `joinBy` serve both. Toggling it **morphs**, region by region, so the reader can see which cell is which place. Seven ship (US states, Australia, Canada, Germany, Brazil, Japan, Europe), each scored against its boundary pack by `npm run check:layout`; `ApexMaps.registerLayout()` takes your own&nbsp;† |
@@ -115,6 +115,7 @@ broken by an unrelated one:
 | [honeycomb](examples/honeycomb.html) | One hexagon per state, and the same map toggled back to real boundaries |
 | [hexbin](examples/hexbin.html) | Twenty thousand points binned, and what drawing every one of them costs |
 | [pixel](examples/pixel.html) | A choropleth sampled into dots: four shapes, two grids, a globe, and no small country lost |
+| [columns](examples/columns.html) | The dots stood up as columns: tilt, shape, a total shared per dot, cities binned onto the lattice; then spikes on a turning globe, standing up or radially |
 | [bubbles](examples/bubbles.html) | Square-root versus linear sizing, second colour encoding |
 | [markers](examples/markers.html) | Seven shapes, categorical colour, clustering |
 | [arcs](examples/arcs.html) | Great circles, antimeridian cutting, curvature, travelling flow |
@@ -240,6 +241,80 @@ it. `grid: 'screen'` keeps it on the screen and refines it as the reader zooms. 
 small to catch a lattice point still gets one dot, and each region stays one element, so the
 legend, tooltip, selection, keyboard focus and drilldown all work as they do on a choropleth.
 [pixel.html](examples/pixel.html) puts every option on a control panel.
+
+### Height
+
+`height` stands each dot up as a column, under one fixed oblique view:
+
+```js
+series: [{ type: 'pixel', joinBy: 'name', data, shape: 'hexagon', height: true }]
+```
+
+`height: true` repeats the series' value, so colour and height agree. An object picks a
+`field`, a `scale` (`'linear'` by default, because a column is read by its length), a `domain`,
+a `range` in pixels at the opening zoom, a `name` and the side `shading`. The tallest column is
+eight rows of dots unless `range` says otherwise, at least 24px and at most 15% of the plot's
+shorter side, and the map is fitted so it stays inside the plot.
+
+- **`geo.view.tilt`** is how far the map is tipped back, 0 to 60 degrees. `'auto'` (the default)
+  is 35 when a pixel series has height and 0 otherwise. North stays up, there is no perspective,
+  and the reader cannot drag it to another angle. A globe and a tile underlay draw untilted.
+- **`per: 'dot'`** shares a region's value between its dots, so a block's volume is the value:
+  the honest choice for totals. With the default `per: 'region'`, a large region's block grows
+  with its area as well as its value, which suits rates and averages.
+- **`data`** bins points onto the lattice (the hexbin datum, combined by `aggregate`, default
+  `'sum'`), so cities or gridded population rise as peaks out of their region rather than as
+  one plateau per region. The region's colour still comes from the series' own data.
+
+Colour stays the primary encoding. A column is judged against neighbours whose bases the
+columns in front can hide, so height is best kept to the measure the colour already shows.
+Every face answers the pointer as its region, so a tall column standing in front of another
+region names itself. Hovering or focusing a region raises its columns above the rest by
+`states.hover.lift` (6px), which also brings a region hidden behind taller rows into view; muting
+a class in the legend lays its columns flat; and debug mode names any region wholly hidden. The
+legend gains a height key of three reference columns, drawn again as the reader crosses zoom
+levels, since columns ride the zoom like the ground.
+
+Columns grow out of the ground in a ripple when `chart.animations.entrance` is on, and tween to
+new heights on `updateSeries` or a legend toggle. Past 4,000 faces, or under
+`prefers-reduced-motion`, they change height without moving, and an export always writes the
+settled heights. Both the tilt and the columns are licensed, as `elevation` (see Licensing).
+[columns.html](examples/columns.html) puts tilt, shape and `per` on controls.
+
+On an orthographic globe there is no tilt, since the globe is already seen from the side, so a
+pixel series with height stands each dot up as a spike out from the centre of the sphere
+instead. Spikes on dots behind the globe that clear the limb are drawn too, clipped to the sky
+outside the disc, and the globe is fitted with room round it for the tallest, which is 35% of
+the radius unless `range` says otherwise.
+
+## Spikes
+
+`type: 'spike'` is a point series whose value is a spike's length:
+
+```js
+series: [{ type: 'spike', name: 'Population (M)', data: cities }] // { name, lon, lat, value }
+```
+
+Rows are placed as bubbles are, by `lon`/`lat` or by a `joinBy` to a region, which puts the
+spike on the region's largest part. `height` takes the same `field`, `scale`, `domain` and
+`range` as a bubble's `size`, with a linear scale by default because a spike is read by its
+length, and a tallest of 15% of the plot's shorter side. `width` is the base in pixels (7 by
+default). Spikes are painted back to front, so a tall spike in front covers the ones behind
+it; each is a lit half and a shaded half, which is what makes it read as standing up. Like
+bubbles, they keep their size on screen as the reader zooms. The pointer finds a spike along
+its whole length, the tooltip points at its tip, and the legend gains a key of three reference
+spikes. Past 2,000 rows spikes are painted as a few batched paths and found by proximity.
+
+`direction: 'radial'` stands spikes out from the centre of an orthographic globe, so the ones
+near the limb rise into the sky, including spikes on places that have turned out of sight.
+A spike near the centre of the disc points at the reader and shows little of its length, so
+radial spikes present a globe rather than compare values: `'up'` is the default everywhere, and
+debug mode says when many spikes face the reader. The key under a radial globe measures a spike
+at the limb, the one place it shows its whole length. On any other projection `'radial'` falls
+back to `'up'`, with a warning.
+
+Spikes standing up are free on any map, a globe included. Radial spikes are licensed, as
+`elevation`. [columns.html](examples/columns.html) shows both on a turning globe.
 
 ## Performance
 
@@ -598,7 +673,7 @@ survives the next one.
 
 | No key needed | Premium (needs a key) |
 |---|---|
-| `choropleth`, `bubble` and `marker` series, and the automatic basemap | Point clustering (`cluster`) and point density (`type: 'hexbin'`) |
+| `choropleth`, `bubble`, `marker` and `spike` series (spikes standing up, on any map), and the automatic basemap | Point clustering (`cluster`) and point density (`type: 'hexbin'`) |
 | Every one of the 13 built-in projections, with spec objects | Projections you register yourself (`registerProjection`) |
 | The geometry registry, all 26 packs, provenance and attribution | Drilldown and the breadcrumb (`drilldown`) |
 | Real boundaries, in every pack and projection | Hex tile layouts (`layout: 'hex'`, `registerLayout`) and pixel maps (`type: 'pixel'`) |
@@ -609,6 +684,7 @@ survives the next one.
 | Flat fills, in every scale and palette | Pattern fills (`fill: { pattern }`) and image fills (`fill: { image }`) |
 | PNG and SVG export | Presentation mode, map-to-chart morphing, time playback, the WebGL tier *(not built yet)* |
 | The accessibility layer | Raster tile underlay (`geo.tiles`) |
+| Flat maps seen from straight above, and the orthographic globe | A third dimension: a tilted view (`geo.view.tilt`), pixel columns (`type: 'pixel'` with `height`, on a flat map or a globe) and radial spikes on a globe (`direction: 'radial'`) |
 
 Without a valid key the licensed features **still work, in full, with a watermark on the map**. That
 is deliberate: evaluate the thing before paying for it, in your own app, with your own data. A valid

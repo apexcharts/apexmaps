@@ -16,6 +16,15 @@
  * story scenes anchor in data or world space so a resize cannot invalidate them
  * (section 5.1, rule 1).
  *
+ * A flat map can also be tipped back (`setTilt`), which is how height reads as
+ * height: the ground is foreshortened vertically about a fixed pivot, after the
+ * projection and before the camera. Living here, at the one place every
+ * projected coordinate comes from, is what keeps outlines, hit targets, labels,
+ * bubbles, annotations and tooltip anchors on the tilted ground without any of
+ * them knowing about it. It is not a camera matrix, because the camera has to
+ * stay a uniform scale and a translate: hit testing, symbol placement and
+ * `screenToWorld` all rely on that.
+ *
  * @module geo/Viewport
  */
 
@@ -42,12 +51,47 @@ export interface GeoPathLike {
   area: (object: unknown) => number
 }
 
+/** The steepest a flat map may be tipped back, in degrees. */
+export const MAX_TILT = 60
+
+const RAD = Math.PI / 180
+
+/** What a d3 projection stream hands downstream. */
+interface GeoSink {
+  point(x: number, y: number, z?: number): void
+  lineStart(): void
+  lineEnd(): void
+  polygonStart(): void
+  polygonEnd(): void
+  sphere?(): void
+}
+
 export class Viewport {
   width: number
   height: number
   projection: GeoProjection | null = null
   projectionName = ''
+  /**
+   * Draws and measures in world space as the map is shown, tilt included. Every
+   * outline, graticule, sphere, annotation area and label anchor goes through it.
+   */
   path: GeoPathLike | null = null
+  /**
+   * The same generator on the untilted ground, for the few callers that work
+   * in the plane the projection itself draws on: sampling a pixel lattice, and
+   * the fit, which sizes the ground before it is tipped back.
+   */
+  groundPath: GeoPathLike | null = null
+  /** Degrees the map is tipped back. 0, looking straight down, unless `setTilt` said otherwise. */
+  tilt = 0
+  /** `cos(tilt)`: how much a vertical distance on the ground is shortened on screen. */
+  tiltCos = 1
+  /**
+   * The world y the tilt shortens distances towards: the middle of the plot as
+   * it was last fitted. Fixed at the fit rather than read live, so a resize that
+   * has not refitted yet cannot move the ground under what was drawn on it.
+   */
+  private _pivot = 0
   camera: CameraState = { k: 1, x: 0, y: 0 }
   /** World-space bounds of the fitted content. */
   worldBounds: WorldBounds | null = null
@@ -92,7 +136,90 @@ export class Viewport {
     // `geoPath` with no context returns SVG path strings. It lives on the
     // viewport rather than inside the renderer because the series measure and
     // project through it too.
-    this.path = geoPath(this.projection as never) as unknown as GeoPathLike
+    this._makePath()
+  }
+
+  /**
+   * Tip the flat map back by `degrees`, clamped to `0..MAX_TILT`.
+   *
+   * Takes effect on the next `fit`, which is where the pivot is chosen and the
+   * ground is sized to leave room for what stands on it. The caller decides
+   * whether a projection may be tilted at all: a globe is refused upstream,
+   * because its marks stand off the sphere instead.
+   */
+  setTilt(degrees: number): void {
+    const t = Number.isFinite(degrees) ? Math.max(0, Math.min(MAX_TILT, degrees)) : 0
+    this.tilt = t
+    this.tiltCos = t > 0 ? Math.cos(t * RAD) : 1
+    this._makePath()
+  }
+
+  /**
+   * Build both path generators for the projection as it stands.
+   *
+   * Every place that used to assign `geoPath(projection)` calls this instead, so
+   * none of them can forget the tilt: an outline built without it drifts off the
+   * dots and labels drawn on the tilted ground. Untilted, `path` is the ground
+   * generator itself and nothing is wrapped, so a flat map pays nothing.
+   *
+   * Tilted, the projection's stream feeds a sink that shortens each y towards
+   * the pivot before handing it on. The wrapper is remembered per downstream
+   * sink: d3 hands the same sink back on every call (one for strings, one for
+   * bounds, one for centroids), and the projection's own stream cache only hits
+   * when it is given the very object it built last time.
+   */
+  private _makePath(): void {
+    const p = this.projection
+    if (!p) {
+      this.path = null
+      this.groundPath = null
+      return
+    }
+    const ground = geoPath(p as never) as unknown as GeoPathLike
+    this.groundPath = ground
+    if (this.tiltCos === 1) {
+      this.path = ground
+      return
+    }
+    const pivot = this._pivot
+    const c = this.tiltCos
+    const wrapped = new WeakMap<GeoSink, GeoSink>()
+    const tilted = {
+      stream(sink: GeoSink) {
+        let inner = wrapped.get(sink)
+        if (!inner) {
+          // Methods are called through `sink` every time rather than captured,
+          // because d3's area and centroid sinks swap their own methods as a
+          // ring starts and ends.
+          inner = {
+            point: (x, y) => sink.point(x, pivot + (y - pivot) * c),
+            lineStart: () => sink.lineStart(),
+            lineEnd: () => sink.lineEnd(),
+            polygonStart: () => sink.polygonStart(),
+            polygonEnd: () => sink.polygonEnd(),
+            sphere: () => sink.sphere?.(),
+          }
+          wrapped.set(sink, inner)
+        }
+        return (p as unknown as { stream: (s: GeoSink) => unknown }).stream(inner)
+      },
+    }
+    this.path = geoPath(tilted as never) as unknown as GeoPathLike
+  }
+
+  /** A point on the ground, as the tilted map shows it. */
+  toTilted([x, y]: WorldPoint): WorldPoint {
+    return this.tiltCos === 1 ? [x, y] : [x, this._pivot + (y - this._pivot) * this.tiltCos]
+  }
+
+  /** A point on the tilted map, back on the ground it was drawn from. */
+  toGround([x, y]: WorldPoint): WorldPoint {
+    return this.tiltCos === 1 ? [x, y] : [x, this._pivot + (y - this._pivot) / this.tiltCos]
+  }
+
+  private _tiltBounds(b: WorldBounds | null): WorldBounds | null {
+    if (!b || this.tiltCos === 1) return b
+    return [this.toTilted(b[0]), this.toTilted(b[1])]
   }
 
   /**
@@ -138,9 +265,17 @@ export class Viewport {
   /**
    * Fit the projection so `object` fills the container, minus padding.
    *
+   * On a tilted map the ground is fitted first, as if seen from straight above,
+   * into a box tall enough that it fills the plot once it is tipped back, less
+   * `headroom` at the top for whatever stands on it. The tilted ground and its
+   * headroom are then centred together in the plot. The headroom is worked out
+   * from the options by the caller, never from the data, so a data update that
+   * changes the heights never moves the map.
+   *
    * @param object Any GeoJSON object: FeatureCollection, Feature or geometry.
+   * @param headroom Screen pixels kept clear above the tilted ground.
    */
-  fit(object: unknown, padding: Padding = 0): void {
+  fit(object: unknown, padding: Padding = 0, headroom = 0): void {
     if (!this.projection || !object) return
     const p =
       typeof padding === 'number'
@@ -152,6 +287,57 @@ export class Viewport {
     const x1 = Math.max(x0 + 1, this.width - p.right)
     const y1 = Math.max(y0 + 1, this.height - p.bottom)
 
+    const c = this.tiltCos
+    this._pivot = this.height / 2
+    const room = Math.max(1, y1 - y0 - (c < 1 ? Math.max(0, headroom) : 0))
+    const middle = (y0 + y1) / 2
+    // Untilted while the ground is fitted: every measurement inside the fit is
+    // in the plane the projection draws on, which is the only plane the fit's
+    // rescaling arithmetic is true in.
+    this.tiltCos = 1
+    let fallback: boolean
+    try {
+      fallback = this._fitGround(object, x0, middle - room / c / 2, x1, middle + room / c / 2)
+    } finally {
+      this.tiltCos = c
+    }
+    this._makePath()
+    if (fallback) {
+      this.fit({ type: 'Sphere' }, padding, headroom)
+      return
+    }
+    if (c < 1) this._placeTilted(object, y0, y1, headroom)
+
+    this.worldBounds = this.measure(object)
+  }
+
+  /**
+   * Move the tilted ground so it and its headroom sit together in the middle of
+   * the plot. Shifting the projection's translate by `dy / cos` moves every
+   * tilted coordinate by `dy`, since the tilt is linear in y.
+   */
+  private _placeTilted(object: unknown, y0: number, y1: number, headroom: number): void {
+    const p = this.projection
+    if (!p || typeof p.translate !== 'function') return
+    const box = this.frameBounds(object)
+    if (!box) return
+    const ground = box[1][1] - box[0][1]
+    const slack = Math.max(0, y1 - y0 - ground - Math.max(0, headroom))
+    const dy = y0 + slack / 2 + Math.max(0, headroom) - box[0][1]
+    if (!Number.isFinite(dy) || Math.abs(dy) < 1e-6) return
+    const [tx, ty] = p.translate()
+    p.translate([tx, ty + dy / this.tiltCos])
+    this._makePath()
+  }
+
+  /**
+   * The fit proper, on the untilted ground.
+   *
+   * @returns Whether nothing of `object` survived and the sphere should be
+   *   fitted instead.
+   */
+  private _fitGround(object: unknown, x0: number, y0: number, x1: number, y1: number): boolean {
+    if (!this.projection) return false
     if (typeof this.projection.fitExtent === 'function') {
       // Decided once, before the scale changes, because it is a question about
       // geography and the projection's orientation, not about pixels.
@@ -175,7 +361,7 @@ export class Viewport {
           ],
           object,
         )
-        this.path = geoPath(this.projection as never) as unknown as GeoPathLike
+        this._makePath()
         this._refineFit(frame, x0, y0, x1, y1)
       }
       // Nothing of `object` survived the clip, so d3 measured an empty box and
@@ -186,18 +372,14 @@ export class Viewport {
       // the honest fallback, an empty globe that a rotation can still fill.
       // Only on projections that can rotate: those are the ones whose clip can
       // hide a whole object, and the ones that can draw a sphere at all.
-      if (!this._fitted() && this.rotatable && !isSphere(object)) {
-        this.fit({ type: 'Sphere' }, padding)
-        return
-      }
+      if (!this._fitted() && this.rotatable && !isSphere(object)) return true
     } else if (typeof this.projection.scale === 'function') {
       // Projections without fitExtent (rare, and only custom ones) get a
       // best-effort centre so they render something sane rather than nothing.
       this.projection.translate([(x0 + x1) / 2, (y0 + y1) / 2])
-      this.path = geoPath(this.projection as never) as unknown as GeoPathLike
+      this._makePath()
     }
-
-    this.worldBounds = this.measure(object)
+    return false
   }
 
   /**
@@ -241,7 +423,7 @@ export class Viewport {
 
     const scale = this.projection.scale() * correction
     this.projection.scale(scale)
-    this.path = geoPath(this.projection as never) as unknown as GeoPathLike
+    this._makePath()
 
     // Re-centre: scaling happened about the projection origin, not the content.
     const scaled = frame()
@@ -251,7 +433,7 @@ export class Viewport {
       translate[0] + (x0 + x1) / 2 - (scaled[0][0] + scaled[1][0]) / 2,
       translate[1] + (y0 + y1) / 2 - (scaled[0][1] + scaled[1][1]) / 2,
     ])
-    this.path = geoPath(this.projection as never) as unknown as GeoPathLike
+    this._makePath()
   }
 
   /**
@@ -285,7 +467,7 @@ export class Viewport {
     const uy = ((by0 + by1) / 2 - ty) / scale
     p.scale(scale * factor)
     p.translate([(x0 + x1) / 2 - ux * scale * factor, (y0 + y1) / 2 - uy * scale * factor])
-    this.path = geoPath(p as never) as unknown as GeoPathLike
+    this._makePath()
     return true
   }
 
@@ -311,7 +493,12 @@ export class Viewport {
    * the tail of the Aleutians. Globes never need this, they turn instead.
    */
   frameBounds(object: unknown): WorldBounds | null {
-    return (this._crossesSeam(object) && this._seamSide(object)) || this.measure(object)
+    // The side is measured on the ground, where the seam's clip works, and
+    // tipped back like everything else drawn.
+    return (
+      (this._crossesSeam(object) && this._tiltBounds(this._seamSide(object))) ||
+      this.measure(object)
+    )
   }
 
   /**
@@ -360,12 +547,14 @@ export class Viewport {
    * plane, so the pieces are exactly the ones the map draws. On the Mercator
    * family the halves stay inside the world square, which is the clip d3 uses
    * there by default and which keeps a polar ring from measuring as infinite.
+   * On the untilted ground, because the clip extent is in the projection's own
+   * plane.
    */
   private _seamSide(object: unknown): WorldBounds | null {
     const p = this.projection
     const clipExtent = p?.clipExtent
     if (!p || typeof clipExtent !== 'function') return null
-    const origin = this.project([-this.rotation[0], 0])
+    const origin = this.groundProject([-this.rotation[0], 0])
     if (!origin) return null
     const previous = clipExtent.call(p) as [[number, number], [number, number]] | null
     const half = Math.PI * p.scale()
@@ -462,12 +651,29 @@ export class Viewport {
     return [(sx - x) / k, (sy - y) / k]
   }
 
-  /** Null when the point is clipped away by the projection. */
+  /** Null when the point is clipped away by the projection. Tilted, as drawn. */
   project(lonLat: LonLat): WorldPoint | null {
+    const w = this.groundProject(lonLat)
+    return w && this.tiltCos !== 1 ? this.toTilted(w) : w
+  }
+
+  /** `project` on the untilted ground, in the plane the projection draws on. */
+  groundProject(lonLat: LonLat): WorldPoint | null {
     if (!this.projection) return null
     const w = this.projection(lonLat)
     if (!w || !Number.isFinite(w[0]) || !Number.isFinite(w[1])) return null
     return w as WorldPoint
+  }
+
+  /**
+   * The place under a world point as drawn (tilted), or null when the
+   * projection has no inverse or the point is off the map.
+   */
+  invert(world: WorldPoint): LonLat | null {
+    if (!this.projection || typeof this.projection.invert !== 'function') return null
+    const ll = this.projection.invert(this.toGround(world))
+    if (!ll || !Number.isFinite(ll[0]) || !Number.isFinite(ll[1])) return null
+    return ll as LonLat
   }
 
   lonLatToScreen(lonLat: LonLat): ScreenPoint | null {
@@ -477,10 +683,7 @@ export class Viewport {
 
   /** Null when the projection has no inverse. */
   screenToLonLat(screen: ScreenPoint): LonLat | null {
-    if (!this.projection || typeof this.projection.invert !== 'function') return null
-    const ll = this.projection.invert(this.screenToWorld(screen))
-    if (!ll || !Number.isFinite(ll[0]) || !Number.isFinite(ll[1])) return null
-    return ll as LonLat
+    return this.invert(this.screenToWorld(screen))
   }
 
   /**
@@ -559,6 +762,8 @@ export class Viewport {
   get tileAligned(): boolean {
     const p = this.projection
     if (!p || !isMercator(this.projectionName)) return false
+    // A tilt foreshortens every tile into a shape the tile is not, as a turn does.
+    if (this.tiltCos !== 1) return false
     if (this.rotation.some((angle) => angle !== 0)) return false
     if (typeof p.angle === 'function' && p.angle() !== 0) return false
     if (typeof p.reflectX === 'function' && p.reflectX()) return false

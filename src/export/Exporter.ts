@@ -136,9 +136,13 @@ export function serializeSvg(
   clone.setAttribute('xmlns', SVG_NS)
   clone.setAttribute('xmlns:xlink', 'http://www.w3.org/1999/xlink')
 
-  // Interaction residue that means nothing outside the page.
+  // Interaction residue that means nothing outside the page. The raised copy of
+  // a hovered region's columns is one: the file is the map, not where the
+  // pointer happened to be. Removed after the style walk, which pairs elements
+  // by document order.
   clone.style.touchAction = ''
   clone.removeAttribute('tabindex')
+  for (const lift of Array.from(clone.querySelectorAll('.apexmaps-column-lift'))) lift.remove()
 
   // Raster tiles stay behind. An SVG drawn as an image for the PNG path may not
   // fetch anything, and a file that needs a tile server, often a key, and for

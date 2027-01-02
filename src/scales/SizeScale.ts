@@ -87,9 +87,16 @@ export class SizeScale {
    *
    * Three circles at round values, drawn concentrically, is the only bubble legend
    * that lets a reader actually decode areas, and it is rarely shipped at all.
+   *
+   * @param max The largest value to pick round steps under. Defaults to the top
+   *   of the domain; a key with only so much room asks for less.
    */
-  legendEntries(count = 3, format: (v: number) => string = defaultFormat): SizeLegendEntry[] {
-    const [, hi] = this.domain
+  legendEntries(
+    count = 3,
+    format: (v: number) => string = defaultFormat,
+    max: number = this.domain[1],
+  ): SizeLegendEntry[] {
+    const hi = max
     if (!Number.isFinite(hi) || hi <= 0) return []
 
     const values = niceSteps(hi, count)
