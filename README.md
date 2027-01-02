@@ -4,7 +4,7 @@ Interactive geographic data visualization and storytelling for the ApexCharts ec
 
 > **Status: stable since 1.0.0.** Written in TypeScript, and the public API follows semantic
 > versioning: breaking changes wait for a major. The engine, seven series (choropleth, pixel,
-> bubble, marker, hexbin, arc, line), hex tile layouts and the morph between them, projections, joins,
+> bubble, marker, hexbin, arc, line), hex tile and Dorling cartogram layouts and the morph between them, projections, joins,
 > scales, pattern and image fills, legend, tooltip, labels, annotations, camera, geometry registry,
 > drilldown, clustering, selection, accessibility layer, raster tile underlay and story scenes are
 > shipped and tested. The story scene schema is provisional in 1.x: it may still change in a minor
@@ -37,7 +37,7 @@ classification, legend, label or tooltip configuration: the defaults are meant t
 | Series | `choropleth`, `pixel` (a choropleth drawn as a lattice of dots, squares, hexagons or diamonds, fixed to the ground or to the screen)&nbsp;†, `bubble` (proportional symbols), `marker` (seven shapes, categorical colour, clustering&nbsp;†), `hexbin` (point density on a hexagonal lattice, count/sum/mean/min/max, refining with the zoom)&nbsp;†, `arc` (great-circle connections, travelling `flow` beads)&nbsp;†, `line` (routes through given vertices)&nbsp;†, plus an automatic basemap whenever no feature series is present |
 | Projections | 13 core projections with aliases (`equalEarth` default, `webMercator`, `epsg:3857`, `albersUsa`, `orthographic`, conics, azimuthals), spec objects with `rotate` / `parallels` / `clipAngle`, and `ApexMaps.registerProjection()`&nbsp;† for the rest of `d3-geo-projection` |
 | Geometry | 26 built-in packs: world countries and land, US states and counties, EU NUTS 0-3, and admin-1 for 15 more countries. Lazy, one request per pack, provenance and attribution attached |
-| Layouts | `layout: 'hex'` redraws a region set as a hex tile map (honeycomb, tilegram): one equal cell per region, keyed the way the boundary pack is keyed, so the same data and the same `joinBy` serve both. Toggling it **morphs**, region by region, so the reader can see which cell is which place. Seven ship (US states, Australia, Canada, Germany, Brazil, Japan, Europe), each scored against its boundary pack by `npm run check:layout`; `ApexMaps.registerLayout()` takes your own&nbsp;† |
+| Layouts | `layout: 'hex'` redraws a region set as a hex tile map (honeycomb, tilegram): one equal cell per region, keyed the way the boundary pack is keyed, so the same data and the same `joinBy` serve both. Toggling it **morphs**, region by region, so the reader can see which cell is which place. Seven ship (US states, Australia, Canada, Germany, Brazil, Japan, Europe), each scored against its boundary pack by `npm run check:layout`; `ApexMaps.registerLayout()` takes your own&nbsp;†. `layout: 'dorling'` draws any region set as a Dorling cartogram: one circle per region, its area proportional to a value, packed without overlap as near the region as it fits, computed from whatever boundaries are loaded, so it needs no table and works on every pack, registered or inline geometry. New data solves again from where the circles are and morphs there, and each drilldown level is a cartogram of its own&nbsp;† |
 | Tiles | `geo.tiles`&nbsp;†: a `{z}/{x}/{y}` raster underlay on `webMercator`, off until you name a provider. It pans and zooms in the same transform as the geometry, keeps the old level on screen until the new one loads, can start from a `minZoom`, and hands every request to your own hook for keys, headers or a proxy. A free `viewChange` event carries the visible bounds and web-map zoom for hosts that draw their own |
 | Data | GeoJSON, TopoJSON, bare geometry, feature arrays; automatic winding repair; join-key auto-detection |
 | Joins | Explicit `joinBy`, mismatch diagnostics with suggestions, FIPS leading-zero repair, opt-in `fuzzyJoin` |
@@ -115,6 +115,7 @@ broken by an unrelated one:
 | [patterns](examples/patterns.html) | A tile per region, with the colour still leading |
 | [image-fill](examples/image-fill.html) | A picture per region, clipped to its own outline |
 | [honeycomb](examples/honeycomb.html) | One hexagon per state, and the same map toggled back to real boundaries |
+| [cartogram](examples/cartogram.html) | States sized by electoral votes, toggled between geography, hex tiles and circles, new data, the world, and a drilldown |
 | [hexbin](examples/hexbin.html) | Twenty thousand points binned, and what drawing every one of them costs |
 | [pixel](examples/pixel.html) | A choropleth sampled into dots: four shapes, two grids, a globe, and no small country lost |
 | [bubbles](examples/bubbles.html) | Square-root versus linear sizing, second colour encoding |
@@ -192,6 +193,52 @@ represent: whether west-to-east and north-to-south order survive, and what share
 shared-arc borders still touch. All seven have no order errors; borders kept run from 72%
 (Germany) to 100% (Australia). Where a compromise is forced the pack records it in prose and
 exempts the pair by name, so a decision already taken cannot hide a new mistake.
+
+### Dorling cartograms
+
+A hex layout gives every region the same weight. A Dorling cartogram gives each region the weight
+of a number: every region becomes a circle whose area is proportional to its value, placed as near
+where the region is as the other circles allow.
+
+```js
+geo: {
+  map: 'us',
+  layout: { type: 'dorling', size: { field: 'votes' }, name: 'Electoral votes' },
+},
+series: [{ joinBy: { data: 'key' }, data, valueField: 'margin' }]
+```
+
+`'dorling'` on its own is the short form. `size` is the object a bubble series takes: `field`
+defaults to the first region series' `valueField`, then `'value'`, and a field a row lacks is read
+from the region's properties, so a pack carrying a figure needs no data at all. Radii run from
+zero, so area stays true to the value, with a floor of 1.5 px so a region at zero stays visible,
+hoverable and able to morph back. Pass `size.domain` to keep circles comparable across updates, or
+`size.range` (pixels at the size the map opened at) to choose the sizes yourself. `gap` is the
+space between neighbours in pixels, and `name` titles the size legend, the size column of the data
+table and the accessible description.
+
+The circles are computed from the boundaries the map has already loaded and fitted, so there is no
+table to author and nothing extra to download, and it works on every pack and on registered or
+inline geometry. Each circle starts where its region's label would sit; the packing pushes
+neighbours apart while a fading pull holds each near home. It is deterministic, so the same data
+draws the same picture on every load. `geo.projection`, `geo.view.fit` and `geo.view.padding`
+decide where the regions are, and the circles are packed inside the box the geography was fitted
+to, so they land on the pixels the geography covered. A toggle keeps the camera and the reader
+watches the regions they zoomed into swell in place. Regions outside that box (the overseas
+departments under the metropolitan bounds of `fr`, or the states beyond a `view.fit` box) have no
+circle, and the diagnostics name them.
+
+New data through `updateSeries` solves again starting from where the circles are, so only the
+circles that have to move do, and each morphs to its new size. A colour-only update moves nothing.
+A resize only rescales. A legend click dims a class without resizing anything. Each drilldown level
+is a cartogram of its own that grows out of the circle that was clicked, and switching between the
+boundaries and the circles while drilled keeps the trail. A county map (3,000 circles) solves in
+tens of milliseconds on a desktop and swaps rather than morphs.
+
+The price is position. Circles cannot overlap, so small, crowded regions get pushed out:
+Connecticut ends up east of Rhode Island. The accessible description says that regions are drawn
+near their place but not on it. Regions the projection cannot place (the territories under
+`albersUsa`) are left out and named in the diagnostics.
 
 26 boundary packs cover world countries and coastline, US states and all 3,231 counties, NUTS levels 0 to 3,
 and admin-1 for China, India, Japan, Germany, the UK, France, Italy, Canada, Brazil, Russia, Mexico,
@@ -640,7 +687,7 @@ survives the next one.
 | `choropleth`, `bubble` and `marker` series, and the automatic basemap | Point clustering (`cluster`) and point density (`type: 'hexbin'`) |
 | Every one of the 13 built-in projections, with spec objects | Projections you register yourself (`registerProjection`) |
 | The geometry registry, all 26 packs, provenance and attribution | Drilldown and the breadcrumb (`drilldown`) |
-| Real boundaries, in every pack and projection | Hex tile layouts (`layout: 'hex'`, `registerLayout`) and pixel maps (`type: 'pixel'`) |
+| Real boundaries, in every pack and projection | Hex tile layouts (`layout: 'hex'`, `registerLayout`), Dorling cartograms (`layout: 'dorling'`) and pixel maps (`type: 'pixel'`) |
 | Tooltips, legends, labels, data labels, states and themes | Editorial annotations (`annotations`) |
 | Zoom, pan, pinch, hover, click and box selection, the camera API and the `viewChange` event | `arc` and `line` route series |
 | Joins, including `fuzzyJoin`, and the join diagnostics | Linked selection across maps (`link: { group }`) |

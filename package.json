@@ -60,6 +60,7 @@
     "check:release": "node scripts/write-release.mjs . --check --badge-from 2",
     "check:geo": "node scripts/check-geo-package.mjs",
     "check:layout": "node scripts/check-hex-layout.mjs",
+    "check:dorling": "node scripts/check-dorling.mjs",
     "check:geo-source": "node scripts/check-geo-source.mjs",
     "check:wrappers": "node scripts/check-wrappers.mjs",
     "build:types": "tsc -p tsconfig.json",

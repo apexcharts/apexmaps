@@ -33,6 +33,13 @@ const ZERO_TICK_CLEARANCE = 0.12
 
 export interface LegendSection {
   title?: string
+  /**
+   * Keep `title` even when `legend.title` is set. For a section that belongs
+   * to no series, such as a Dorling layout's circles: `legend.title` names the
+   * colour, and printing it over the key to the sizes says the circles measure
+   * the colour.
+   */
+  ownTitle?: boolean
   /** Classed or gradient colour legend. */
   items?: LegendItem[]
   continuous?: boolean
@@ -133,7 +140,7 @@ export class Legend {
   private renderSection(section: LegendSection): HTMLElement {
     const wrap = html('div', { class: 'apexmaps-legend-section' })
 
-    const title = this.options.title ?? section.title
+    const title = section.ownTitle ? section.title : (this.options.title ?? section.title)
     if (title) {
       wrap.appendChild(html('div', { class: 'apexmaps-legend-title', text: title }))
     }
@@ -387,12 +394,25 @@ export class Legend {
 
     const pad = 2
     const width = largest.radius * 2 + pad * 2 + 56
-    const height = largest.radius * 2 + pad * 2 + 14
-    const baseline = height - pad - 1
+    const baseline = largest.radius * 2 + pad + 13
     const centreX = largest.radius + pad
 
-    const children: SVGElement[] = []
+    // Each label sits level with the top of its circle, unless that is closer
+    // than a line of text to the label above, when it steps down a line and its
+    // leader slants to reach it. Small circles (a Dorling of counties, where the
+    // largest is a few pixels across) otherwise printed all three labels on top
+    // of one another.
+    const LINE = 11
+    const labelY: number[] = []
     for (const entry of sizes) {
+      const top = baseline - entry.radius * 2
+      const previous = labelY[labelY.length - 1]
+      labelY.push(previous === undefined ? top : Math.max(top, previous + LINE))
+    }
+    const height = Math.max(baseline + pad + 1, labelY[labelY.length - 1] + LINE / 2 + pad)
+
+    const children: SVGElement[] = []
+    sizes.forEach((entry, i) => {
       children.push(
         svg('circle', {
           cx: centreX,
@@ -410,7 +430,7 @@ export class Legend {
           x1: centreX,
           x2: centreX + largest.radius + 6,
           y1: baseline - entry.radius * 2,
-          y2: baseline - entry.radius * 2,
+          y2: labelY[i],
           stroke: 'currentColor',
           'stroke-opacity': 0.25,
           'stroke-dasharray': '2 2',
@@ -419,14 +439,14 @@ export class Legend {
       children.push(
         svg('text', {
           x: centreX + largest.radius + 9,
-          y: baseline - entry.radius * 2,
+          y: labelY[i],
           'dominant-baseline': 'middle',
           'font-size': 10,
           fill: 'currentColor',
           text: entry.label,
         }),
       )
-    }
+    })
 
     const chart = svg(
       'svg',

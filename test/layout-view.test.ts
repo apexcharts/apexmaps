@@ -126,6 +126,62 @@ describe.skipIf(!hasPacks)('a grid layout and the geography settings', () => {
     expect(framed(map)).toBe(true)
   })
 
+  it('seeds each Dorling circle where the geography view labels its region', async () => {
+    // At the opening size a circle's coordinates are the geography's pixels, so
+    // a circle too small to be pushed aside sits exactly on its region's label
+    // anchor, the centroid of the region's largest part. Michigan's is on the
+    // lower peninsula, not out in the lakes between its two.
+    const geography = await make({ geo: { map: 'us' } })
+    const anchorOf = new Map(
+      geography.geo!.features.map((f) => [f.key, geography.anchors.get(f.index)?.world]),
+    )
+    const map = await make({
+      geo: { map: 'us', layout: { type: 'dorling', size: { range: [1, 1] }, gap: 0 } },
+    })
+    let compared = 0
+    for (const feature of map.geo!.features) {
+      const expected = anchorOf.get(feature.key)!
+      const [x, y] = map.anchors.get(feature.index)!.world
+      expect(Math.hypot(x - expected[0], y - expected[1]), feature.key).toBeLessThan(0.5)
+      compared++
+    }
+    expect(compared).toBe(51)
+  })
+
+  it('seeds a Dorling through the geography projection and fit, which a grid ignores', async () => {
+    const circles = {
+      type: 'dorling' as const,
+      size: { range: [1, 1] as [number, number] },
+      gap: 0,
+    }
+    const albers = await make({ geo: { map: 'us', layout: circles } })
+    const geography = await make({
+      geo: { map: 'us', projection: 'mercator', view: { fit: CONUS } },
+    })
+    const mercator = await make({
+      geo: { map: 'us', projection: 'mercator', view: { fit: CONUS }, layout: circles },
+    })
+    const at = (map: ApexMaps, key: string) => {
+      const feature = map.geo!.features.find((f) => f.key === key)
+      return feature && map.anchors.get(feature.index)!.world
+    }
+    // Each circle sits where the Mercator geography labels its region.
+    for (const key of ['WA', 'ME', 'FL', 'TX', 'MI']) {
+      const [x, y] = at(mercator, key)!
+      const [gx, gy] = at(geography, key)!
+      expect(Math.hypot(x - gx, y - gy), key).toBeLessThan(0.5)
+    }
+    // Under Mercator fitted to the lower 48, Alaska and Hawaii are off the
+    // frame, so they are left out rather than pressed against its edge; under
+    // albersUsa they are insets at the bottom.
+    expect(at(albers, 'AK')).toBeDefined()
+    expect(at(mercator, 'AK')).toBeUndefined()
+    expect((mercator.mapMeta?.layout as { unplaced: string[] }).unplaced).toEqual(
+      expect.arrayContaining(['AK', 'HI']),
+    )
+    expect(mercator.viewport.projectionName).toBe('identity')
+  })
+
   it('lets updateOptions clear a projection by passing undefined', async () => {
     const plain = await make({ geo: { map: 'us' } })
     const map = await make({ geo: { map: 'us', projection: 'mercator' } })

@@ -20,6 +20,7 @@
  */
 
 import { EASINGS } from '../utils/easing'
+import { layoutKind } from '../core/Layout'
 import type {
   EasingName,
   GeoOptions,
@@ -30,8 +31,11 @@ import type {
   ViewTransition,
 } from '../types'
 
+/** A layout as `geo.layout` takes it: a name, or an options object such as `{ type: 'dorling' }`. */
+export type DrawnLayout = NonNullable<GeoOptions['layout']>
+
 /** What a scene's `layout` accepts, other than `null`. */
-export type SceneLayout = NonNullable<GeoOptions['layout']> | 'none'
+export type SceneLayout = DrawnLayout | 'none'
 
 /** Where a step becomes current: a fraction of the scroller's height, or pixels from its top. */
 export type StepLine = { fraction: number } | { px: number }
@@ -79,10 +83,17 @@ export interface SceneState {
   description?: string
   /** The scene's own word: null follows `geo.layout`, `'none'` forces real boundaries. */
   layout: SceneLayout | null
-  /** What that comes to against the options: the layout drawn, or null for real boundaries. */
-  effectiveLayout: string | null
+  /**
+   * What that comes to against the options: the layout drawn, or null for real
+   * boundaries. May be an options object, so compare it with `sameLayout`,
+   * never `===`.
+   */
+  effectiveLayout: DrawnLayout | null
   drillPath: readonly string[]
-  /** Layout and trail in one string, so two levels compare as strings. */
+  /**
+   * Layout kind and trail in one string, so two levels compare as strings. By
+   * kind: a Dorling layout with a new gap is the same level, drawn again.
+   */
   levelKey: string
   /** Null is the level's opening view and rotation. */
   view: ViewTarget | null
@@ -105,7 +116,7 @@ export interface SceneState {
 /** What the resolver needs to know about the options beyond the story. */
 export interface StoryBase {
   /** `geo.layout` as the options resolve it. */
-  layout: string | null
+  layout: DrawnLayout | null
   /** Annotation ids the options set themselves. */
   annotationIds: ReadonlySet<string>
   /** Ids generated for annotations that set none (`point-0` and the like). */
@@ -113,7 +124,7 @@ export interface StoryBase {
   /** Whether a configured series declares a drilldown. */
   drilldown: boolean
   /** Whether the top map can be drawn in this layout. */
-  layoutAvailable: (layout: string) => boolean
+  layoutAvailable: (layout: DrawnLayout) => boolean
 }
 
 export interface StoryResolution {
@@ -417,14 +428,19 @@ export function resolveStory(story: unknown, base: StoryBase): StoryResolution {
 
     if ('layout' in scene && scene.layout !== undefined) {
       const next = scene.layout
+      // A name, or an options object as `geo.layout` takes one.
+      const kind =
+        typeof next === 'string' || (isObject(next) && typeof next.type === 'string')
+          ? layoutKind(next)
+          : null
       if (next === null || next === 'none') layout = next
-      else if (typeof next !== 'string' || !next) {
+      else if (!kind) {
         warnings.push(
-          `${where}: layout ${JSON.stringify(next)} is not a layout name, so it keeps the previous layout.`,
+          `${where}: layout ${JSON.stringify(next)} is not a layout name or options, so it keeps the previous layout.`,
         )
-      } else if (!base.layoutAvailable(next)) {
+      } else if (!base.layoutAvailable(next as DrawnLayout)) {
         warnings.push(
-          `${where}: no ${quote(next)} layout exists for this map, so it keeps the previous layout.`,
+          `${where}: no ${quote(kind)} layout exists for this map, so it keeps the previous layout.`,
         )
       } else layout = next as SceneLayout
     }
@@ -652,14 +668,14 @@ function deepLinkOf(value: unknown, warnings: string[]): string | null {
 /** The layout a scene's word comes to: null for real boundaries. */
 export function effectiveLayout(
   layout: SceneLayout | null,
-  configured: string | null,
-): string | null {
+  configured: DrawnLayout | null,
+): DrawnLayout | null {
   if (layout === null) return configured
   return layout === 'none' ? null : layout
 }
 
-export function levelKeyOf(layout: string | null, drillPath: readonly string[]): string {
-  return `${layout ?? ''}|${drillPath.join('/')}`
+export function levelKeyOf(layout: DrawnLayout | null, drillPath: readonly string[]): string {
+  return `${layoutKind(layout) ?? ''}|${drillPath.join('/')}`
 }
 
 function transitionOf(

@@ -57,12 +57,16 @@ import {
 } from './core/GeoCatalogue'
 import type { MapMeta } from './core/MapRegistry'
 import type { LayoutPack } from './geo/HexLayout'
+import { buildDorling, dorlingGap, dorlingPlane, DORLING_UNIT } from './geo/Dorling'
+import type { DorlingPlane, DorlingRegion, DorlingSeed } from './geo/Dorling'
+import { dorlingLayout, dorlingSizeKey, layoutKind, sameLayout } from './core/Layout'
+import type { DorlingLayout } from './core/Layout'
 import { normalizeGeo } from './geo/GeoData'
 import { Viewport } from './geo/Viewport'
 import { Camera } from './geo/Camera'
 import type { CameraTarget } from './geo/Camera'
 import type { Rotation } from './geo/Versor'
-import { registerProjection, listProjections, isCustomProjection } from './geo/Projections'
+import { registerProjection, listProjections, isCustomProjection, isGlobe } from './geo/Projections'
 import type { ProjectionFactory } from './geo/Projections'
 import { SvgRenderer } from './renderers/SvgRenderer'
 import { LevelGhost } from './renderers/LevelGhost'
@@ -92,7 +96,7 @@ import { BaseFeatures } from './series/BaseFeatures'
 import { Legend } from './components/Legend'
 import type { LegendSection } from './components/Legend'
 import { Tooltip } from './components/Tooltip'
-import { Labels, labelAnchor } from './components/Labels'
+import { Labels, labelAnchor, mainPart } from './components/Labels'
 import type { LabelCandidate } from './components/Labels'
 import { Annotations, type AnnotationFilter } from './components/Annotations'
 import { Breadcrumb } from './components/Breadcrumb'
@@ -120,7 +124,10 @@ import { formatNumber } from './scales/Scale'
 import { resolveLocale, fillTemplate, type ResolvedLocale } from './core/Locale'
 import { TileLayer } from './renderers/TileLayer'
 import type { Scale } from './scales/Scale'
+import type { SizeScale } from './scales/SizeScale'
+import { resolveJoin } from './data/Join'
 import type { JoinResult } from './data/Join'
+import { readNumber } from './series/accessors'
 import type { Cluster } from './geo/Cluster'
 import type {
   Anchor,
@@ -133,6 +140,8 @@ import type {
   DrilldownOptions,
   GeoInput,
   InteractionOptions,
+  JoinSpec,
+  LayoutOption,
   LegendOptions,
   LonLat,
   MapSource,
@@ -312,6 +321,12 @@ interface DrillFrame {
   camera: CameraState
   /** Key of the feature that was clicked to leave this level. */
   key: string
+  /**
+   * The Dorling layout that level was drawn as, held with it so that climbing
+   * back shows the same circles without solving them again. Null when the
+   * level was drawn any other way.
+   */
+  dorling: DorlingState | null
 }
 
 /**
@@ -340,6 +355,80 @@ interface LevelChangeOptions {
 function sameKeys(a: readonly string[], b: readonly string[]): boolean {
   return a.length === b.length && a.every((key, i) => key === b[i])
 }
+
+/**
+ * A Dorling layout on screen: the boundaries its circles stand for, and the
+ * last solve, which the next solve on the same seeds starts from so that a
+ * circle stays where the reader last saw it.
+ */
+interface DorlingState {
+  /** Where the circles are seeded from, kept so a new solve needs no new seeds. */
+  seeding: DorlingSeeding
+  /** What the radii were worked out under, function fields aside. */
+  sizeKey: string
+  /** The gap the circles were packed with, in pixels at the size the map opened at. */
+  gap: number
+  /**
+   * The size of each region, in the order of `seeding.regions`. A new solve is
+   * asked for by these numbers changing, never by the options that produced
+   * them: an accessor written inline is a new function on every framework
+   * render, and reads the same numbers.
+   */
+  values: (number | null)[]
+  /** Where the last solve left each circle, and its largest radius, in solve units. */
+  solution: { x: Float64Array; y: Float64Array; rMax: number }
+  /** The radius scale, in solve units, for the size legend. */
+  scale: SizeScale
+  /** The size each region was drawn at, by key, for the tooltip, table and keyboard. */
+  sizes: Map<string, number | null>
+  /** What the size measures (see `DorlingLayoutOptions.name`). */
+  name: string
+  /** The size field when it is a string, which the tooltip then leaves out of its extras. */
+  field?: string
+  /** Debug notes about this solve, reported with every build of the series. */
+  notes: string[]
+}
+
+/**
+ * The seeds of a Dorling layout: each region's place on the geography, moved
+ * into the solve plane. Only the geography decides them (the region set, the
+ * projection, its turn and the framing), so new sizes or a new gap solve again
+ * from the same seeds without going back to the boundaries.
+ */
+interface DorlingSeeding {
+  /** The real boundaries as loaded, which the circles are computed from. */
+  base: { id?: string; meta?: MapMeta; geo: NormalizedGeo }
+  /** The region set the circles stand for, read before they replaced the boundaries. */
+  setId?: string
+  /** Region set, projection, turn and framing the seeds were taken under. */
+  seedKey: string
+  /**
+   * Whether the seeds came from a flat copy of a globe. Then the circles are
+   * not on the pixels the geography was drawn on, and a camera aimed at one
+   * means nothing on the other.
+   */
+  fromGlobe: boolean
+  /** The base features, one group per key, in the order of `regions`. */
+  groups: NormalizedFeature[][]
+  regions: DorlingRegion[]
+  plane: DorlingPlane
+  /** Keys of the circles in solve order, so a warm start is only used on the same circles. */
+  keys: string[]
+  /** Notes about the seeding, reported with every solve made from it. */
+  notes: string[]
+}
+
+/**
+ * A region set token for inline geometry, which has no id to compare. Keyed by
+ * the object itself, which the options carry by reference, so toggling one
+ * inline map between its boundaries and a layout pairs its regions for a morph,
+ * and two different inline maps still never do.
+ */
+const INLINE_SETS = new WeakMap<object, string>()
+let inlineSets = 0
+
+/** A timestamp in ms, for the debug note on a slow Dorling solve. */
+const now = (): number => (typeof performance !== 'undefined' ? performance.now() : Date.now())
 
 interface GlobalScope {
   instances: { id: string; instance: ApexMaps }[]
@@ -525,6 +614,8 @@ class ApexMaps extends BaseChart {
   private _reveal: LevelReveal | null = null
   /** Regions in flight between two representations of the same set. */
   private _morph: LayoutMorph | null = null
+  /** The Dorling layout drawn now, or null when `geo.layout` draws anything else. */
+  private _dorling: DorlingState | null = null
   /**
    * Which level change is the current one. Each drill and climb takes the next
    * number, and `_abortLevelChange` takes one too, so a change whose number is
@@ -549,7 +640,7 @@ class ApexMaps extends BaseChart {
   /** The absolute drill in flight: the trail it is heading to, and its promise. */
   private _pathRun: { keys: readonly string[]; done: Promise<string[]> } | null = null
   /** The scene layout change in flight: the layout it asks for, and its promise. */
-  private _layoutRun: { layout: string | null; done: Promise<boolean> } | null = null
+  private _layoutRun: { layout: LayoutOption | null; done: Promise<boolean> } | null = null
   /** Which `_setLayout` call is the current one; see `_levelChange`. */
   private _layoutToken = 0
   /**
@@ -729,9 +820,11 @@ class ApexMaps extends BaseChart {
 
     this.geo = this._ingest(resolved.data)
     this.warnings.push(...this.geo.warnings)
-    this._noteLayoutCoverage()
 
     this._buildViewport()
+    // After the fit, which is what places the circles, and before the series,
+    // which join to the geometry that will be drawn.
+    this._applyDorling()
     this._buildSeries()
     this._draw()
     this._fitDrawnLegend()
@@ -767,19 +860,498 @@ class ApexMaps extends BaseChart {
    * different from data quietly going missing. Rows for an unplaced region are
    * dropped by the join like any other unmatched key, so without this the only
    * evidence is a number that fails to appear anywhere on the map.
+   *
+   * Gathered with the other layout notes on every build of the series, not once
+   * at render: every update starts its notes afresh, and a note written only by
+   * `render()` was gone after the first `updateSeries`, and never there at all
+   * for a layout turned on through `updateOptions`.
    */
-  private _noteLayoutCoverage(): void {
-    const layout = this.mapMeta?.layout as { of?: string } | undefined
-    if (!layout || !this.geo) return
-    const unplaced = (this.mapMeta?.layout as { unplaced?: string[] })?.unplaced
-    if (!unplaced?.length) return
-
-    this.warnings.push(
+  private _layoutCoverage(): string[] {
+    const layout = this.mapMeta?.layout as { of?: string; unplaced?: string[] } | undefined
+    const unplaced = layout?.unplaced
+    if (!layout || !this.geo || !unplaced?.length) return []
+    return [
       `this layout places ${this.geo.features.length} of the ${
         this.geo.features.length + unplaced.length
       } regions in ${layout.of ?? 'the boundary pack'}. ` +
         `Deliberately absent: ${unplaced.join(', ')}. ` +
         'Rows keyed to those regions will not appear.',
+    ]
+  }
+
+  /**
+   * Replace the boundaries just loaded with their Dorling circles, when
+   * `geo.layout` asks for them.
+   *
+   * Runs after the real geometry has been ingested and fitted, because that
+   * fit is what places the circles: each is seeded where its region's label
+   * would sit, inside the box the geography view framed, so at the size the map
+   * opened at the circles land on the pixels the geography covered. The circles
+   * then go through ingest as a layout like any other, on the identity
+   * projection with `meta.layout`, so every rule that already keys on a layout
+   * (projection and fit stand down, tiles stand down, the morph pairs regions
+   * by region set, the licence gate) applies with nothing added for them.
+   *
+   * A `geo.map` that already names a layout is drawn as that layout. Resolving
+   * the pack it is a layout of instead would quietly rewrite what the caller
+   * asked for, so `_layoutNotes` says so and nothing is replaced.
+   */
+  private _applyDorling(): void {
+    const layout = dorlingLayout(this.config.geo?.layout)
+    if (!layout || !this.geo || !this.viewport.path || this.mapMeta?.layout) {
+      this._dorling = null
+      return
+    }
+    const started = now()
+    const seeding = this._seedDorling()
+    if (!seeding) {
+      this._dorling = null
+      return
+    }
+    // Warm from the last solve when it was made on the same seeds and the same
+    // circles, which is what keeps a circle where the reader last saw it.
+    const previous = this._dorling
+    const warm =
+      previous &&
+      previous.seeding.seedKey === seeding.seedKey &&
+      previous.seeding.keys.length === seeding.keys.length &&
+      previous.seeding.keys.every((key, i) => key === seeding.keys[i])
+        ? previous
+        : null
+    this._placeDorling(layout, seeding, this._dorlingSizes(layout, seeding), warm, started)
+  }
+
+  /**
+   * Solve the circles again when what sizes them has changed, warm from where
+   * they are, and swap them in. For the updates that leave the geography alone:
+   * new data through `updateSeries`, a new gap or size option, a responsive
+   * rule. Nothing happens when the sizes come out the same, which is every
+   * update that only recolours, so a colour change never moves a circle.
+   *
+   * @returns Null when the circles stayed as they were. Otherwise the shapes
+   *   that were on screen, captured before the swap and before any morph in
+   *   flight was landed, for the caller to morph from once it has drawn.
+   */
+  private _syncDorling(): { from: Map<string, string> | null } | null {
+    const layout = dorlingLayout(this.config.geo?.layout)
+    const state = this._drawsDorling() ? this._dorling : null
+    if (!layout || !state) return null
+    const started = now()
+    const sizing = this._dorlingSizes(layout, state.seeding)
+    const gap = layout.gap ?? dorlingGap(state.seeding.keys.length)
+    if (
+      dorlingSizeKey(layout) === state.sizeKey &&
+      gap === state.gap &&
+      sizing.values.every((value, i) => value === state.values[i])
+    ) {
+      // What the size is called can still have changed (a `name`, or the
+      // series it is named after), and that is words in the legend and the
+      // accessible text, not geometry.
+      state.name = sizing.name
+      state.field = sizing.field
+      return null
+    }
+    // A morph in flight holds the paths it is writing, and would go on writing
+    // its old targets over the new circles.
+    const from = this._landMorph()
+    this._placeDorling(layout, state.seeding, sizing, state, started)
+    return { from }
+  }
+
+  /**
+   * Where each region's circle starts from, in the solve plane, or null when
+   * the geography gives nowhere to put any.
+   *
+   * Taken from the live view, which has just been fitted to the real
+   * boundaries (see `_applyDorling`).
+   */
+  private _seedDorling(): DorlingSeeding | null {
+    const geo = this.geo as NormalizedGeo
+    const baseMeta = this.mapMeta
+    const setId = this._regionSetId()
+    const target = this._fitTarget ?? geo.collection
+    const notes: string[] = []
+
+    // A globe shows half the regions at a time and frames the sphere, neither of
+    // which is a picture circles can be placed on. The rule is that a Dorling
+    // places exactly the regions the flat view of the same map would, so the
+    // seeds come from that flat view: the pack's own flat projection, or Equal
+    // Earth.
+    let view = this.viewport
+    if (this.viewport.isGlobeView) {
+      const recommended = baseMeta?.projection as ProjectionName | ProjectionSpec | undefined
+      const recommendedName =
+        typeof recommended === 'string' ? recommended : (recommended?.name ?? '')
+      const flat = recommended && !isGlobe(recommendedName) ? recommended : 'equalEarth'
+      view = new Viewport({ width: this.viewport.width, height: this.viewport.height })
+      view.setProjection(flat)
+      view.fit(target, (this.config.geo.view?.padding ?? 16) as Padding)
+      notes.push(
+        `geo.layout: a globe has no flat picture to place circles on, so this Dorling layout is placed ` +
+          `as the "${view.projectionName}" projection draws the map.`,
+      )
+    }
+    const path = view.path
+    // The box the fit just framed, measured by the fit itself.
+    const box = view.fittedFrame ?? view.frameBounds(target)
+    if (!path || !box) return null
+
+    // One circle per key. A pack can carry one region as several features
+    // (New South Wales and Jervis Bay; Australia and its reef islands), and
+    // circles for each would be the same region counted twice. Features with no
+    // key at all have nothing to merge on, so each keeps a circle of its own.
+    const groups: NormalizedFeature[][] = []
+    const byKey = new Map<string, NormalizedFeature[]>()
+    for (const feature of geo.features) {
+      const group = feature.key ? byKey.get(feature.key) : undefined
+      if (group) {
+        group.push(feature)
+        continue
+      }
+      groups.push([feature])
+      if (feature.key) byKey.set(feature.key, groups[groups.length - 1])
+    }
+
+    const seeds: DorlingSeed[] = []
+    const regions: DorlingRegion[] = []
+    for (const group of groups) {
+      let area = 0
+      let largest: NormalizedFeature | null = null
+      let largestArea = -1
+      for (const feature of group) {
+        if (!feature.geometry) continue
+        const measured = path.area(feature.geometry)
+        if (!Number.isFinite(measured)) continue
+        area += measured
+        if (measured > largestArea) {
+          largestArea = measured
+          largest = feature
+        }
+      }
+      // Where the region's label sits: the centroid of its largest part, not of
+      // the whole geometry, which puts France in the Atlantic and Fiji halfway
+      // round the world. On the live view that is the anchor `_buildViewport`
+      // has just worked out, and taking it saves two more passes over every
+      // boundary, which on a 10m pack through albersUsa is most of the cost.
+      // No finite seed (a territory `albersUsa` does not draw) leaves the
+      // region out, and `meta.layout.unplaced` names it.
+      const anchor =
+        largest && view === this.viewport ? this.anchors.get(largest.index)?.world : undefined
+      const centroid =
+        anchor ??
+        (largest?.geometry && view !== this.viewport
+          ? path.centroid(mainPart(path, largest.geometry))
+          : [Number.NaN, Number.NaN])
+      seeds.push({ x: centroid[0], y: centroid[1], area })
+      const first = group[0]
+      const raw = geo.collection.features[first.index] as { id?: string | number } | undefined
+      regions.push({ key: first.key, id: raw?.id, properties: first.properties })
+    }
+
+    // The padding the fit kept around the box, which the geography view still
+    // draws into: a region cut by the box's edge with its anchor in that band
+    // keeps its circle.
+    const padding = (this.config.geo.view?.padding ?? 16) as Padding
+    const margin: [number, number, number, number] =
+      typeof padding === 'number'
+        ? [padding, padding, padding, padding]
+        : [padding.top ?? 0, padding.right ?? 0, padding.bottom ?? 0, padding.left ?? 0]
+    const plane = dorlingPlane(seeds, [box[0][0], box[0][1], box[1][0], box[1][1]], margin)
+    // The coverage note names them with the rest of `unplaced`; this says why,
+    // because a region missing from a map that plainly has room for it reads
+    // as a bug until the reader knows the box they asked for left it out.
+    const outside = plane.outside.length
+    if (outside) {
+      notes.push(
+        `geo.layout: ${outside} ${outside === 1 ? 'region lies' : 'regions lie'} outside the box ` +
+          'the map is fitted to (geo.view.fit, or the bounds the map recommends), and the circles ' +
+          `are packed inside that box, so ${outside === 1 ? 'it has' : 'they have'} no circle. ` +
+          'Widen geo.view.fit to include them.',
+      )
+    }
+    return {
+      base: { id: this.mapId, meta: baseMeta, geo },
+      setId,
+      seedKey: this._seedKey(view, setId),
+      fromGlobe: view !== this.viewport,
+      groups,
+      regions,
+      plane,
+      keys: plane.placed.map((index) => regions[index].key),
+      notes,
+    }
+  }
+
+  /**
+   * What places a region on the geography's pixels: the region set, the
+   * projection as asked for and as it turned out (turn included), and the
+   * framing. Two views that agree on it put every region on the same pixel, so
+   * seeds taken under one are seeds under the other, and a camera aimed at one
+   * is aimed at the same places on the other.
+   */
+  private _seedKey(view: Viewport, setId: string | undefined): string {
+    return JSON.stringify([
+      setId ?? null,
+      this.userOptions.geo?.projection ?? null,
+      view.projectionName,
+      view.rotation.map((angle) => Math.round(angle * 1000) / 1000),
+      this.userOptions.geo?.view?.fit ?? null,
+      this.config.geo.view?.padding ?? null,
+    ])
+  }
+
+  /**
+   * Size, pack and draw the circles from `seeding`, and put them on screen in
+   * place of whatever geometry is there.
+   *
+   * @param warm The layout on screen, when the new solve should start from it:
+   *   same seeds, same circles. Its largest radius is kept too while the size
+   *   options are unchanged, so a circle whose number did not change keeps its
+   *   size and only the ones that changed grow or shrink. Unless that solve had
+   *   no positive size to scale by: a map drawn before its data arrives has a
+   *   largest radius of zero, and keeping that pinned every circle to the
+   *   floor for good.
+   * @param started When the work began, for the debug note on a slow solve.
+   */
+  private _placeDorling(
+    layout: DorlingLayout,
+    seeding: DorlingSeeding,
+    sizing: { values: (number | null)[]; name: string; field?: string },
+    warm: DorlingState | null,
+    started: number,
+  ): void {
+    const { regions, plane, keys, setId } = seeding
+    const baseMeta = seeding.base.meta
+    const geo = seeding.base.geo
+    const notes = [...seeding.notes]
+    const sizeKey = dorlingSizeKey(layout)
+    const gap = layout.gap ?? dorlingGap(keys.length)
+
+    const built = buildDorling({
+      regions,
+      plane,
+      values: sizing.values,
+      size: layout.size,
+      gap,
+      rMax:
+        warm && warm.sizeKey === sizeKey && warm.solution.rMax > 0 ? warm.solution.rMax : undefined,
+      from: warm ? warm.solution : null,
+    })
+    const { solution } = built
+
+    const placed = keys.length
+    if (placed && solution.missing === placed) {
+      notes.push(
+        `geo.layout: no region has a size value, so every circle is drawn at the smallest size. ` +
+          `Set geo.layout.size.field to the field that holds it; it is read from the rows of the ` +
+          `first region series, then from each region's properties.`,
+      )
+    } else if (solution.missing) {
+      notes.push(
+        `geo.layout: ${solution.missing} ${solution.missing === 1 ? 'region has' : 'regions have'} ` +
+          'no size value, so ' +
+          (solution.missing === 1 ? 'it is' : 'they are') +
+          ' drawn at the smallest size.',
+      )
+    }
+    if (solution.negative) {
+      notes.push(
+        `geo.layout: ${solution.negative} ${solution.negative === 1 ? 'region has' : 'regions have'} ` +
+          'a negative size, which an area cannot show, so ' +
+          (solution.negative === 1 ? 'it is' : 'they are') +
+          ' drawn at the smallest size. Consider a diverging choropleth for values either side of zero.',
+      )
+    }
+    const ms = now() - started
+    if (solution.overlap > (gap * plane.s) / 2 + 1e-9) {
+      notes.push(
+        `geo.layout: the Dorling packing stopped after ${solution.passes} passes with circles still ` +
+          'closer than the gap allows.',
+      )
+    }
+    // Only when it is worth knowing: a county map, or a slow device. A state
+    // map places its circles in a few milliseconds, most of them measuring the
+    // boundaries' areas.
+    if (ms >= 50) {
+      notes.push(`geo.layout: placing ${placed} circles took ${Math.round(ms)} ms.`)
+    }
+
+    // What the circles answer to. `kind` is what tells them from a grid, and
+    // `of` is the region set read before the swap, so a toggle from the
+    // boundaries morphs into them. No `fixed`: unlike a grid, a Dorling of
+    // counties is worth zooming into.
+    const keyField = geo.keyField && geo.keyField !== '$id' ? geo.keyField : undefined
+    const meta: MapMeta = {
+      ...(baseMeta ?? {}),
+      projection: 'identity',
+      bounds: built.bounds,
+      keyField: geo.keyField,
+      // Labelled by key, as a hex layout is: most circles are far too small for
+      // a name, and the key is what fits.
+      labelField: keyField ?? baseMeta?.labelField,
+      layout: { kind: 'dorling', of: setId, unplaced: built.unplaced.filter(Boolean) },
+    }
+    delete meta.fixed
+
+    const sizes = new Map<string, number | null>()
+    regions.forEach((region, i) => {
+      if (region.key) sizes.set(region.key, sizing.values[i])
+    })
+    this._dorling = {
+      seeding,
+      sizeKey,
+      gap,
+      values: sizing.values,
+      solution: { x: solution.x, y: solution.y, rMax: solution.rMax },
+      scale: solution.scale,
+      sizes,
+      name: sizing.name,
+      field: sizing.field,
+      notes,
+    }
+
+    this.mapMeta = meta
+    this.geo = this._ingest(built.collection, meta)
+    this.labels?.destroy()
+    this.annotations?.destroy()
+    this._buildViewport()
+  }
+
+  /**
+   * Each region's size value, in the order of `groups`, and what to call it.
+   *
+   * Read the way the size series reads its own value: the first region series
+   * in `series`, visible or not, joined by its own `joinBy` and `fuzzyJoin`, and
+   * the field from `size.field`, that series' `valueField`, then `'value'`. A
+   * string field a row lacks is read off the region's properties, the fallback
+   * `normalizeBy` already uses, so a pack carrying a population needs no data.
+   * `normalizeBy` itself is not applied: a size is an amount.
+   */
+  private _dorlingSizes(
+    layout: DorlingLayout,
+    { base: { geo }, groups }: DorlingSeeding,
+  ): { values: (number | null)[]; name: string; field?: string } {
+    const series = this.config.series.find(
+      (s) => s.type === 'choropleth' || s.type === 'pixel' || s.type === undefined,
+    ) as
+      | {
+          name?: string
+          data?: readonly unknown[]
+          joinBy?: JoinSpec
+          fuzzyJoin?: boolean
+          valueField?: string | ((datum: unknown) => number | null | undefined)
+        }
+      | undefined
+    const join = series
+      ? resolveJoin({
+          features: geo.features,
+          data: series.data ?? [],
+          joinBy: series.joinBy,
+          geoKeyField: geo.keyField,
+          fuzzy: !!series.fuzzyJoin,
+        })
+      : null
+    const field = layout.size.field ?? series?.valueField ?? 'value'
+
+    const values = groups.map((group) => {
+      let row: unknown
+      if (join) {
+        for (const feature of group) {
+          row = join.byFeatureIndex.get(feature.index)
+          if (row != null) break
+        }
+      }
+      const properties = group[0].properties
+      if (typeof field === 'function') return readNumber(row ?? properties, field)
+      return (row == null ? null : readNumber(row, field)) ?? readNumber(properties, field)
+    })
+
+    const name =
+      layout.name ??
+      (typeof layout.size.field === 'string' ? layout.size.field : undefined) ??
+      (layout.size.field == null ? series?.name : undefined) ??
+      this._text.dorling.size
+    return { values, name, field: typeof field === 'string' ? field : undefined }
+  }
+
+  /**
+   * The debug notes `geo.layout` has for the map as it is now. Read on every
+   * build of the series, which is the point at which every other note is
+   * gathered afresh.
+   */
+  private _layoutNotes(): string[] {
+    const notes = this._layoutCoverage()
+    if (!dorlingLayout(this.config.geo?.layout)) return notes
+    const drawn = this.mapMeta?.layout as { kind?: string } | undefined
+    if (drawn?.kind === 'dorling') {
+      return [...notes, ...(this._dorling?.notes ?? []), ...this._dorlingPointNotes()]
+    }
+    if (drawn) {
+      notes.push(
+        `geo.layout: 'dorling' was not applied, because geo.map "${String(this.config.geo.map)}" ` +
+          'already names a layout, which is drawn as it is. Name its boundary pack in geo.map to ' +
+          'draw the regions as circles.',
+      )
+    }
+    return notes
+  }
+
+  /**
+   * The note for series placed by longitude and latitude, which a Dorling
+   * layout has no place for. Read from the series as they are now rather than
+   * kept with the solve, because `updateSeries` can add or drop such a series
+   * without changing a single size.
+   */
+  private _dorlingPointNotes(): string[] {
+    const points = this.config.series.some(
+      (s) =>
+        s.type === 'marker' ||
+        s.type === 'arc' ||
+        s.type === 'line' ||
+        s.type === 'hexbin' ||
+        (s.type === 'bubble' &&
+          (s.data ?? []).some((row) => {
+            const r = row as { lon?: unknown; lng?: unknown; lat?: unknown } | null
+            return !!r && typeof r.lat === 'number'
+          })),
+    )
+    return points
+      ? [
+          'geo.layout: points, routes and bubbles placed by longitude and latitude have no place on ' +
+            'a Dorling layout, which is drawn on its own plane, so they are drawn where that plane ' +
+            'puts their coordinates. Bubbles joined to regions sit on their circles.',
+        ]
+      : []
+  }
+
+  /**
+   * What a Dorling circle measures and how big it is drawn, for the tooltip,
+   * the keyboard and the data table. Null on any other map.
+   */
+  private _dorlingSize(key: string): { label: string; value: number | null } | null {
+    const state = this._drawsDorling() ? this._dorling : null
+    if (!state || !state.sizes.has(key)) return null
+    return { label: state.name, value: state.sizes.get(key) ?? null }
+  }
+
+  /** The size row a region's default tooltip carries under a Dorling layout. */
+  private _tooltipSize(
+    mark: ResolvedMark,
+  ): { label: string; value: number | null; field?: string; only?: boolean } | undefined {
+    if (!mark.feature) return undefined
+    const size = this._dorlingSize(mark.feature.key)
+    if (!size) return undefined
+    return { ...size, field: this._dorling?.field, only: mark.series instanceof BaseFeatures }
+  }
+
+  /**
+   * Whether the geometry on screen is the Dorling layout `_dorling` describes.
+   * A drill below it draws real boundaries with the state still held for the
+   * way back up, and those boundaries have no sizes to report.
+   */
+  private _drawsDorling(): boolean {
+    return (
+      !!this._dorling && (this.mapMeta?.layout as { kind?: string } | undefined)?.kind === 'dorling'
     )
   }
 
@@ -800,22 +1372,25 @@ class ApexMaps extends BaseChart {
    * `map` drawn in `layout`: the one place a layout turns into geometry, which
    * `geo.layout` and a story scene's `layout` both go through.
    */
-  private _sourceFor(map: MapSource, layout: string | null | undefined): MapSource {
-    if (!layout || typeof map !== 'string') return map
+  private _sourceFor(map: MapSource, layout: LayoutOption | undefined): MapSource {
+    const kind = layoutKind(layout)
+    // A Dorling layout is computed from the real boundaries once they are
+    // loaded (see `_applyDorling`), so the boundaries are what to load.
+    if (!kind || kind === 'dorling' || typeof map !== 'string') return map
 
-    const id = layoutIdFor(map, layout)
+    const id = layoutIdFor(map, kind)
     if (id) return id
 
     // Falling back to real boundaries here would draw a perfectly good map that
     // silently is not the one that was asked for, which is the worst outcome.
     const available = geoLayouts().map((l) => `"${l.of}"`)
     throw new Error(
-      `ApexMaps: no "${layout}" layout exists for map "${map}". ` +
+      `ApexMaps: no "${kind}" layout exists for map "${map}". ` +
         (available.length
           ? `Layouts are available for ${available.join(', ')}. `
           : 'No layouts are registered. ') +
-        'Author one with ApexMaps.registerLayout(id, { keyField, cells }), or drop geo.layout ' +
-        'to draw real boundaries.',
+        'Author one with ApexMaps.registerLayout(id, { keyField, cells }), use ' +
+        "geo.layout: 'dorling', which works on any map, or drop geo.layout to draw real boundaries.",
     )
   }
 
@@ -1382,6 +1957,7 @@ class ApexMaps extends BaseChart {
     withColorScope(this.element, () => this._constructSeries(geo), unresolved)
 
     for (const s of this.series) this.warnings.push(...s.warnings)
+    this.warnings.push(...this._layoutNotes())
     for (const c of unresolved) {
       this.warnings.push(
         `colour "${c}" could not be resolved; ramps, hover and label contrast use it as written`,
@@ -1685,7 +2261,13 @@ class ApexMaps extends BaseChart {
       this.renderer?.clearBasePath(className)
     }
 
-    if (sphere?.show) {
+    // Both are drawn in longitude and latitude, which a layout does not have:
+    // its coordinates are cells or circles on a plane. Through that plane the
+    // sphere came out as a stray rectangle, and a graticule whose path came out
+    // empty left the geography view's lines standing behind the layout. Kept in
+    // the options, so they return with the geography.
+    const layout = !!this.mapMeta?.layout
+    if (sphere?.show && !layout) {
       const d = this.viewport.path({ type: 'Sphere' })
       if (d) {
         draw(d, 'apexmaps-sphere', {
@@ -1698,7 +2280,7 @@ class ApexMaps extends BaseChart {
       clear('apexmaps-sphere')
     }
 
-    if (graticule?.show) {
+    if (graticule?.show && !layout) {
       const generator = geoGraticule()
       if (graticule.step) generator.step([graticule.step, graticule.step])
       const d = this.viewport.path(generator())
@@ -1882,6 +2464,8 @@ class ApexMaps extends BaseChart {
     if (!this.legend) return
 
     const sections: LegendSection[] = []
+    const dorling = this._dorlingLegend()
+    if (dorling) sections.push(dorling)
     for (const series of this.renderTargets) {
       if (series instanceof BubbleSeries) {
         sections.push({
@@ -1958,6 +2542,32 @@ class ApexMaps extends BaseChart {
     this.legend.render(sections)
   }
 
+  /**
+   * The nested reference circles for a Dorling layout, first in the legend,
+   * because size is what the layout is for.
+   *
+   * Sized at the fit, not at the current zoom, as a bubble legend is: it is a
+   * key to the map as framed, and one that swelled with every zoom step would
+   * jostle the rest of the legend about while saying nothing new. It has no
+   * `seriesIndex`, so it is not a control: a size is not a class a reader could
+   * switch off (see `BubbleSeries.toggleClass`).
+   */
+  private _dorlingLegend(): LegendSection | null {
+    const state = this._drawsDorling() ? this._dorling : null
+    if (!state) return null
+    // Pixels per emitted unit under the identity fit, read off the projection
+    // so the legend follows a resize with the circles it describes.
+    const origin = this.viewport.project([0, 0])
+    const across = this.viewport.project([1, 0])
+    if (!origin || !across) return null
+    const unit = Math.hypot(across[0] - origin[0], across[1] - origin[1]) / DORLING_UNIT
+    const sizes = state.scale
+      .legendEntries()
+      .map((entry) => ({ ...entry, radius: entry.radius * unit }))
+      .filter((entry) => entry.radius > 0)
+    return sizes.length ? { title: state.name, ownTitle: true, sizes } : null
+  }
+
   private _drawAttribution(): void {
     // The tile provider's credit first, while its tiles are on screen: it is the
     // larger share of what the reader is looking at.
@@ -1999,23 +2609,34 @@ class ApexMaps extends BaseChart {
     const itemSeries = this.series.filter(isItemSeries)
     const itemData = this.series.some((s) => s.kind === 'features') ? undefined : itemSeries[0]
 
+    const text = this._text
+    // A Dorling layout says what the circles are, because nothing else on the
+    // page does for a reader who cannot see them: that size is the value, and
+    // that where a circle sits is only near its region.
+    const dorling = this._drawsDorling() ? this._dorling : null
+    const dorlingSentence = dorling
+      ? ` ${fillTemplate(text.dorling.description, { name: dorling.name })}`
+      : ''
+
     let description =
       this.config.a11y.description === 'auto'
-        ? itemData
-          ? this._describeItemSeries(itemData)
-          : A11y.describe({
-              type: this.config.chart.type ?? 'choropleth',
-              featureCount: this.geo.features.length,
-              seriesName: primary?.legendTitle(),
-              domain:
-                primary instanceof ChoroplethSeries && !ordinal ? primary.scale.domain : undefined,
-              extremes,
-              classDescription:
-                primary instanceof ChoroplethSeries
-                  ? Legend.describe(primary.legendItems())
-                  : undefined,
-              noDataCount: values.length - withValues.length,
-            })
+        ? (itemData
+            ? this._describeItemSeries(itemData)
+            : A11y.describe({
+                type: this.config.chart.type ?? 'choropleth',
+                featureCount: this.geo.features.length,
+                seriesName: primary?.legendTitle(),
+                domain:
+                  primary instanceof ChoroplethSeries && !ordinal
+                    ? primary.scale.domain
+                    : undefined,
+                extremes,
+                classDescription:
+                  primary instanceof ChoroplethSeries
+                    ? Legend.describe(primary.legendItems())
+                    : undefined,
+                noDataCount: values.length - withValues.length,
+              })) + dorlingSentence
         : (this.config.a11y.description ?? '')
 
     const label = this.config.a11y.label ?? description.split('.')[0]
@@ -2054,16 +2675,37 @@ class ApexMaps extends BaseChart {
         : this._itemSeries(stop.seriesId)?.itemAt(stop.index)?.anchor,
     )
 
-    const text = this._text
+    // Under a Dorling layout every region row gains the size its circle is drawn
+    // at, since that is the other half of what the map shows.
+    const sizeCell = (f: NormalizedFeature): string | number => {
+      const size = dorling?.sizes.get(f.key)
+      return size == null ? text.noData : size
+    }
 
     if (primary instanceof ChoroplethSeries) {
       this.a11y.renderTable({
         caption: primary.legendTitle() ?? text.dataTable.caption,
-        columns: [text.dataTable.area, primary.legendTitle() ?? text.dataTable.value],
+        columns: [
+          text.dataTable.area,
+          primary.legendTitle() ?? text.dataTable.value,
+          ...(dorling ? [dorling.name] : []),
+        ],
         rows: this.geo.features.map((f) => {
           const v = primary.valueFor(f)
-          return [Tooltip.defaultTitle(f), v == null ? primary.scale.nullLabel : v]
+          return [
+            Tooltip.defaultTitle(f),
+            v == null ? primary.scale.nullLabel : v,
+            ...(dorling ? [sizeCell(f)] : []),
+          ]
         }),
+      })
+    } else if (dorling && !itemData) {
+      // Circles sized from the regions' own properties, with no series to
+      // colour them: the sizes are the data, and the only table there is.
+      this.a11y.renderTable({
+        caption: dorling.name,
+        columns: [text.dataTable.area, dorling.name],
+        rows: this.geo.features.map((f) => [Tooltip.defaultTitle(f), sizeCell(f)]),
       })
     } else {
       // Bubble, marker and arc series get their table from their own rows.
@@ -3133,6 +3775,7 @@ class ApexMaps extends BaseChart {
         geo: this.geo as NormalizedGeo,
         camera,
         key: feature.key,
+        dorling: this._drawsDorling() ? this._dorling : null,
       })
       this.drillPath.push({
         key: feature.key,
@@ -3141,14 +3784,25 @@ class ApexMaps extends BaseChart {
       })
 
       this._enterLevel({ mapSource: target, mapId: resolved.id, mapMeta: meta, geo: scoped.geo })
+      // Each level is a Dorling of its own, computed from the child boundaries
+      // just fitted, exactly as a first render of that level would draw it. The
+      // clicked circle's place on screen is what the handoff below lands these
+      // circles on, so the level grows out of the circle the reader clicked.
+      // Solved cold: the parent's solve is of other regions, and it stays with
+      // the frame above for the way back.
+      this._dorling = null
+      this._applyDorling()
       this.warnings.push(...ingested.warnings, `drilldown: ${scoped.note}`)
 
       // The child level is fitted to its own extent, so the camera it settles at
       // is neutral. Whatever zoom brought the reader here describes the parent
       // projection and is meaningless under the new fit.
       const settled: CameraState = { k: 1, x: 0, y: 0 }
+      // Measured on what is drawn now: under a Dorling layout that is the circles
+      // `_applyDorling` just solved, not the boundaries they stand for.
+      const drawn = this.geo ?? scoped.geo
       const handoff = parentRect
-        ? this._cameraForRect(this.viewport.measure(scoped.geo.collection), parentRect)
+        ? this._cameraForRect(this.viewport.measure(drawn.collection), parentRect)
         : null
       this.camera?.stop()
       this.viewport.camera = handoff ?? settled
@@ -3236,6 +3890,12 @@ class ApexMaps extends BaseChart {
     // survives holding an inline delay.
     this._reveal?.destroy()
     this._reveal = null
+    // The same goes for a layout morph still in flight (a drill straight after
+    // a toggle). It writes to marks the level change is about to prune, keeps
+    // the labels hidden until it ends, and its end would clear whichever morph
+    // the new level had started by then.
+    this._morph?.destroy()
+    this._morph = null
     this.labels?.destroy()
     this.annotations?.destroy()
     // The trail appears above the plot with the first level down and goes with
@@ -3261,13 +3921,34 @@ class ApexMaps extends BaseChart {
     this.breadcrumb?.destroy()
   }
 
+  /**
+   * Put a level above back on screen as it was left: the same geometry, the
+   * same camera, and under a Dorling layout the same circles, with no solve.
+   *
+   * Unless the layout was switched between the boundaries and their circles
+   * while the reader was below this level (see `updateOptions`). Then the
+   * level comes back in the representation on screen now, because a trail that
+   * climbed from circles into boundaries would read as the toggle undoing
+   * itself. Both directions need no fetch: the boundaries are held with the
+   * circles they were solved from, and circles are computed from boundaries.
+   * The camera is kept either way, since the circles are drawn on the
+   * boundaries' pixels.
+   */
   private _restoreLevel(frame: DrillFrame): void {
+    const wantsDorling = layoutKind(this.config.geo?.layout) === 'dorling'
+    const held = frame.dorling
+    const base = held && !wantsDorling ? held.seeding.base : null
     this._enterLevel({
       mapSource: frame.mapSource,
-      mapId: frame.mapId,
-      mapMeta: frame.mapMeta,
-      geo: frame.geo,
+      mapId: base ? base.id : frame.mapId,
+      mapMeta: base ? base.meta : frame.mapMeta,
+      geo: base ? base.geo : frame.geo,
     })
+    this._dorling = wantsDorling ? held : null
+    // Sized from the series as they stand, which at this point are usually
+    // still the level being left: the circles start on the floor and grow
+    // when the `drillup` handler puts this level's data back.
+    if (wantsDorling && !held) this._applyDorling()
     this.camera?.stop()
     this.viewport.camera = { ...frame.camera }
   }
@@ -3687,6 +4368,7 @@ class ApexMaps extends BaseChart {
             series: mark.series,
             format: this.config.tooltip.valueFormatter,
             noData: this._text.noData,
+            size: this._tooltipSize(mark),
           })
 
       // An empty string means "nothing to say about this mark", the same as it
@@ -3848,14 +4530,17 @@ class ApexMaps extends BaseChart {
     if (!series) return name
 
     const valueFormatter = this.config.tooltip.valueFormatter
-    const defaultText = series.describe(feature, {
-      name,
-      format:
-        typeof valueFormatter === 'function'
-          ? (value: number) => Tooltip.defaultValue(value, valueFormatter)
-          : (value: number) =>
-              Number.isInteger(value) ? value.toLocaleString() : value.toFixed(2),
-    })
+    const format =
+      typeof valueFormatter === 'function'
+        ? (value: number) => Tooltip.defaultValue(value, valueFormatter)
+        : (value: number) => (Number.isInteger(value) ? value.toLocaleString() : value.toFixed(2))
+    let defaultText = series.describe(feature, { name, format })
+    // The size a Dorling circle is drawn at, as the tooltip gives it, unless it
+    // is the value just spoken. The basemap has no value to speak, only a name.
+    const size = this._dorlingSize(feature.key)
+    if (size && (series instanceof BaseFeatures || size.value !== series.valueFor(feature))) {
+      defaultText += `, ${size.label} ${size.value == null ? this._text.noData : format(size.value)}`
+    }
     const formatter = this.config.a11y.announcementFormatter
     if (typeof formatter !== 'function') return defaultText
 
@@ -4157,6 +4842,13 @@ class ApexMaps extends BaseChart {
     const refit = this.story?.holdsFit() ?? false
     // A `responsive` rule can swap the scenes for a shorter list at this width.
     const stories = this._storyCache?.resolution
+    // A morph in flight writes each frame into the paths it started on, and
+    // lands them on the strings it was heading for, which were drawn at the old
+    // size. Left running through a resize it redrew every region it moved at
+    // the old scale over the new one, where it stayed. Landed first, the
+    // redraw below rescales what it landed.
+    this._morph?.destroy()
+    this._morph = null
     const previousCenter = this.viewport.center()
     const previousZoom = this.viewport.camera.k
     // A resize must not un-spin the globe, for the same reason it must not
@@ -4165,11 +4857,21 @@ class ApexMaps extends BaseChart {
 
     const pass = () => {
       this._measure()
+      // A Dorling layout is solved on a plane of its own, not in pixels, so a
+      // resize only rescales it: the refit below is all it needs. A responsive
+      // rule can still give it new options at the new width, and those are
+      // new circles, with series joined to them afresh.
+      const resolved = !!this._syncDorling()
       this.renderer?.resize(this.viewport.width, this.viewport.height)
       this.labels?.destroy()
       this.annotations?.destroy()
       this._buildViewport(previousRotation)
-      this._reprojectSeries()
+      if (resolved) {
+        this.warnings = []
+        this._buildSeries()
+      } else {
+        this._reprojectSeries()
+      }
 
       // Preserve the reader's position across a resize: refitting to the data would
       // silently discard wherever they had navigated to.
@@ -4326,9 +5028,20 @@ class ApexMaps extends BaseChart {
     // as soon as the reader reached one.
     this._warnUnimplemented()
     this._endReveal()
+    // Under a Dorling layout new numbers are new circles. They are solved warm
+    // from where the circles are, so each stays where the reader last saw it,
+    // and they are swapped in before the series are built, because the series
+    // join to the geometry that will be drawn. Here and not only in
+    // `updateOptions`, because the framework wrappers send a change of data
+    // alone through this call.
+    const resized = this._syncDorling()
     this._buildSeries()
     this._draw()
+    // Before the morph starts, because a relayout lands any morph in flight:
+    // new data that gives the legend another line would otherwise stop the
+    // circles the moment they set off.
     this._reconcileHeight()
+    if (resized?.from) this._startMorph(resized.from)
     this._reportDiagnostics()
     this.emit('updated', { instance: this })
   }
@@ -4667,15 +5380,22 @@ class ApexMaps extends BaseChart {
   /**
    * Whether `map` can be drawn in `layout`, asked the way drawing it would ask.
    *
-   * This only knows the layouts that exist today, which all swap a named map
-   * for a layout pack of another id. A layout computed from the geometry
-   * itself, or one drawn from geometry passed as an object, would fail this
-   * check although `geo.layout` draws it, and every scene naming it would be
-   * dropped. Any new kind of layout has to be answered here the way its own
-   * draw path answers it, and the premium gate's grid check (which counts any
-   * scene layout as a grid) has to learn which kinds are grids.
+   * A grid layout swaps a named map for a layout pack of another id, so it
+   * exists when `_sourceFor` finds one. A Dorling layout is computed from the
+   * boundaries themselves after they load (see `_applyDorling`), so
+   * `_sourceFor` hands back the map unchanged, and asking it would drop every
+   * scene naming one. It is answered the way its draw path answers it instead:
+   * any map that loads as real boundaries can be drawn as circles, and only a
+   * map that already names a layout (`'us/states@hex'`) cannot, since
+   * `_applyDorling` leaves that drawn as it is. Any new kind of layout has to
+   * be answered here the way its own draw path answers it, and the premium
+   * gate's grid check (which counts any scene layout as a grid) has to learn
+   * which kinds are not grids.
    */
-  private _layoutExists(map: string, layout: string): boolean {
+  private _layoutExists(map: string, layout: LayoutOption): boolean {
+    const kind = layoutKind(layout)
+    if (!kind) return false
+    if (kind === 'dorling') return !mapMeta(map)?.layout
     try {
       return this._sourceFor(map, layout) !== map
     } catch {
@@ -4753,12 +5473,12 @@ class ApexMaps extends BaseChart {
         const sameLevel =
           !!inFlight &&
           sameKeys(inFlight.keys, state.drillPath) &&
-          (this.config.geo?.layout ?? null) === state.effectiveLayout
+          sameLayout(this.config.geo?.layout ?? null, state.effectiveLayout)
         if (this._drilling && !sameLevel) this._abortLevelChange()
         // A layout on its way to this scene's is waited for; one on its way to
         // another is superseded by the scene's own, through the load token.
         const layout = this._layoutRun
-        if (layout) return layout.layout === state.effectiveLayout ? layout.done : null
+        if (layout) return sameLayout(layout.layout, state.effectiveLayout) ? layout.done : null
         if (!this._drilling) this.camera?.stop()
         return null
       },
@@ -4851,17 +5571,57 @@ class ApexMaps extends BaseChart {
   }
 
   /**
+   * Whether the config changed from `previous` to a new map: one that has to be
+   * loaded and ingested afresh, which abandons the drill trail.
+   */
+  private _mapChanged(previous: ResolvedOptions): boolean {
+    return this._geometryChange(previous).mapChanged
+  }
+
+  /**
+   * How the geometry changes from `previous` to the config now, read before
+   * anything is redrawn.
+   *
    * Layout counts as a map change: `updateOptions({ geo: { layout: 'hex' } })`
    * leaves `geo.map` alone but has to fetch and ingest different geometry, so
    * comparing only `map` would change the config and redraw the old shapes.
    * This is the path a geography-to-honeycomb toggle takes, and a scene's
-   * layout takes it too.
+   * layout takes it too. Compared by the kind of layout, not by identity: the
+   * options merge copies an object layout on every update, so
+   * `{ type: 'dorling' }` is never `===` to the one before it, and every update
+   * would have reloaded the map. A change to a Dorling layout's own options is
+   * not a new map either: the boundaries it is computed from are already here,
+   * and `_syncDorling` solves again from them if the change moves anything.
+   *
+   * Switching between the boundaries and their circles below the top of a
+   * drill trail is not a new map. Taken as one, it abandoned the trail and
+   * loaded what drilling had written into `geo.map`, which is the child pack
+   * whole: every county in the country, where the reader was looking at one
+   * state's. The circles are computed from the boundaries on screen, and the
+   * boundaries are held with the circles, so the switch is made in place,
+   * with no fetch, and the trail stays (`_restoreLevel` switches each level
+   * above as the reader climbs back to it). A grid layout is loaded as a
+   * geometry of its own, so a switch to or from one still takes the
+   * map-change path.
    */
-  private _mapChanged(previous: ResolvedOptions): boolean {
-    return (
-      previous.geo?.map !== this.config.geo?.map ||
-      (previous.geo?.layout ?? null) !== (this.config.geo?.layout ?? null)
-    )
+  private _geometryChange(previous: ResolvedOptions): {
+    previousKind: string | null
+    nextKind: string | null
+    switchInPlace: boolean
+    mapChanged: boolean
+  } {
+    const previousKind = layoutKind(previous.geo?.layout)
+    const nextKind = layoutKind(this.config.geo?.layout)
+    const switchInPlace =
+      this.drillPath.length > 0 &&
+      previous.geo?.map === this.config.geo?.map &&
+      previousKind !== nextKind &&
+      previousKind !== 'hex' &&
+      nextKind !== 'hex' &&
+      (this._drawsDorling() || !this.mapMeta?.layout)
+    const mapChanged =
+      (previous.geo?.map !== this.config.geo?.map || previousKind !== nextKind) && !switchInPlace
+    return { previousKind, nextKind, switchInPlace, mapChanged }
   }
 
   /**
@@ -4907,9 +5667,22 @@ class ApexMaps extends BaseChart {
     previous: ResolvedOptions,
     { redrawGeometry, instant }: { redrawGeometry?: boolean; instant?: boolean } = {},
   ): Promise<boolean> {
-    const mapChanged = this._mapChanged(previous)
+    // See `_geometryChange` for why layouts are compared by kind, and when a
+    // switch between the boundaries and their circles is made in place.
+    const { previousKind, nextKind, switchInPlace, mapChanged } = this._geometryChange(previous)
+    const drawsDorling = this._drawsDorling()
+    const drilled = this.drillPath.length > 0
     const projectionChanged =
       JSON.stringify(previous.geo?.projection) !== JSON.stringify(this.config.geo?.projection)
+    // Under a Dorling layout the projection and the framing are where the
+    // circles are seeded from, so changing any of them seeds them again. Under
+    // the boundaries and a grid, only the projection is read here, as before.
+    const framingChanged =
+      projectionChanged ||
+      JSON.stringify(previous.geo?.view?.fit ?? null) !==
+        JSON.stringify(this.config.geo?.view?.fit ?? null) ||
+      JSON.stringify(previous.geo?.view?.padding ?? null) !==
+        JSON.stringify(this.config.geo?.view?.padding ?? null)
     const sizeChanged =
       previous.chart?.width !== this.config.chart?.width ||
       previous.chart?.height !== this.config.chart?.height ||
@@ -4919,16 +5692,40 @@ class ApexMaps extends BaseChart {
 
     // Captured before the swap, because after it the marks hold the new shapes
     // and the old ones are gone. Both halves of the comparison are needed: the
-    // shapes on screen now, and which region set they were a picture of.
+    // shapes on screen now, and which region set they were a picture of. And
+    // captured before a morph still in flight is stopped, because stopping it
+    // lands every region on its target: a second toggle made mid-flight then
+    // snapped each region to where the first was heading and flew it back from
+    // there, instead of turning round from where the reader could see it.
+    //
+    // Under a Dorling layout every update is captured, because any of them can
+    // move the circles (new sizes, a new gap, new framing). The morph runs when
+    // they did move, or when a flight was already under way: a colour change
+    // made while circles are still flying lets the flight go on from where it
+    // was rather than landing it. Never for a resize alone, which rescales
+    // every circle and is not a change anyone needs to follow.
+    const reseed = drawsDorling && !mapChanged && (framingChanged || !!redrawGeometry)
+    const pixelsBefore = this._drawnPixels()
+    const inFlight = !!this._morph
+    const morphFrom = mapChanged || switchInPlace || drawsDorling ? this._captureShapes() : null
     this._morph?.destroy()
     this._morph = null
     this._endReveal()
-    const morphFrom = mapChanged ? this._captureShapes() : null
+    let moved = mapChanged || reseed || switchInPlace
     const morphSet = this._regionSetId()
     const wasGrid = !!this.mapMeta?.layout
 
-    if (redrawGeometry || mapChanged || projectionChanged) {
-      if (mapChanged) {
+    if (redrawGeometry || mapChanged || projectionChanged || reseed || switchInPlace) {
+      if ((reseed || switchInPlace) && drawsDorling && this._dorling) {
+        // Back to the boundaries the circles stand for, to seed them again
+        // under the new projection or framing, or to draw them as they are
+        // when the circles are being switched off. Already loaded, so no
+        // fetch, and the drill trail stays: nothing the reader navigated has
+        // changed.
+        const { base } = this._dorling.seeding
+        this.mapMeta = base.meta
+        this.geo = base.geo
+      } else if (mapChanged) {
         // A caller changing the map is a new starting point, so any drilldown
         // trail is abandoned rather than left pointing at levels that no longer
         // relate to what is on screen. Drilling changes the map through its own
@@ -4967,6 +5764,13 @@ class ApexMaps extends BaseChart {
       this.labels?.destroy()
       this.annotations?.destroy()
       this._buildViewport()
+      // The same step `render()` takes, so a toggle into a Dorling layout draws
+      // what a first render with the same options would.
+      if (mapChanged || reseed || switchInPlace) this._applyDorling()
+    } else if (drawsDorling) {
+      // New data, a new gap or new size options: solved again from the same
+      // seeds, warm, when it changes any size. The shapes were captured above.
+      moved = !!this._syncDorling()
     }
 
     this._applyTheme()
@@ -4995,7 +5799,14 @@ class ApexMaps extends BaseChart {
     // Only between two pictures of the same regions. Changing `map` outright
     // shares no keys with what was on screen, so there is nothing to interpolate
     // along and the swap stays a swap.
-    if (!instant && morphFrom && morphSet && morphSet === this._regionSetId()) {
+    // A change made as a cut (`instant`) swaps with no morph at all.
+    if (
+      !instant &&
+      morphFrom &&
+      (moved || inFlight) &&
+      morphSet &&
+      morphSet === this._regionSetId()
+    ) {
       this._startMorph(morphFrom)
     }
 
@@ -5005,10 +5816,21 @@ class ApexMaps extends BaseChart {
     // as well. Without this a geography view zoomed to one island carries its
     // zoom into a hex grid, which turns zoom and pan off, so the reader is left
     // looking at a few cells with no gesture to get out.
-    const layoutChanged =
-      (previous.geo?.layout ?? null) !== (this.config.geo?.layout ?? null) ||
-      wasGrid !== !!this.mapMeta?.layout
-    if (layoutChanged) this._resetCameraToFit(this._morph ? this._morphMs() : 0)
+    //
+    // Except between the boundaries and their Dorling circles, drawn on the
+    // same pixels: a circle is seeded where its region's label sat and framed
+    // by the box the boundaries were fitted to, so a camera aimed at the north
+    // east of one is aimed at the north east of the other, and the reader
+    // watches the regions they zoomed into swell in place. Not after a hex
+    // grid, a globe (whose circles are seeded from a flat copy), new framing in
+    // the same update, or a drill the toggle abandoned.
+    const layoutChanged = previousKind !== nextKind || wasGrid !== !!this.mapMeta?.layout
+    const samePixels =
+      (!drilled || switchInPlace) &&
+      !framingChanged &&
+      pixelsBefore !== null &&
+      pixelsBefore === this._drawnPixels()
+    if (layoutChanged && !samePixels) this._resetCameraToFit(this._morph ? this._morphMs() : 0)
 
     // The interaction tree is plain data (no formatters), so a JSON comparison is
     // exact. Recreating drops any gesture mid-flight, which is why it only happens
@@ -5099,9 +5921,12 @@ class ApexMaps extends BaseChart {
           : wanted
 
     const run = this._layoutRun
-    if (run && run.layout === effective) return run.done
+    // By value, never by identity: the options merge copies an object layout
+    // on every update, so the scene's `{ type: 'dorling' }` and the one the
+    // config holds are equal without being the same object.
+    if (run && sameLayout(run.layout, effective)) return run.done
     const token = ++this._layoutToken
-    if (!run && effective === (this.config.geo?.layout ?? null)) {
+    if (!run && sameLayout(effective, this.config.geo?.layout ?? null)) {
       // Nothing to draw differently; the overlay only records who decided it.
       this._sceneOverlay = { ...this._sceneOverlay, layout: wanted }
       if (wanted === undefined) delete this._sceneOverlay.layout
@@ -5117,7 +5942,7 @@ class ApexMaps extends BaseChart {
     // Recorded before the climb below yields, so that a call made in that gap
     // sees this one on its way: one for the same layout joins it, and any other
     // takes the next token, which this one checks when it wakes.
-    const record: { layout: string | null; done: Promise<boolean> } = {
+    const record: { layout: LayoutOption | null; done: Promise<boolean> } = {
       layout: effective,
       done: Promise.resolve(false),
     }
@@ -5135,7 +5960,7 @@ class ApexMaps extends BaseChart {
     wanted: SceneOverlay['layout'],
     motion: NonNullable<LevelChangeOptions['motion']>,
     token: number,
-    record: { layout: string | null; done: Promise<boolean> },
+    record: { layout: LayoutOption | null; done: Promise<boolean> },
   ): Promise<boolean> {
     if (this._drillStack.length) {
       await this._climb(Infinity, { motion: 'cut', settle: false, announce: false })
@@ -5791,6 +6616,12 @@ class ApexMaps extends BaseChart {
     if (!root) {
       throw new Error('Nothing to export yet: render() must complete first.')
     }
+    // A layout morph is finished for the same reason. Its frames are written
+    // straight into each region's path, so a file made mid-flight kept regions
+    // halfway between two representations, with nothing in the file to land
+    // them. Stopping it puts every region on the shape it was heading for.
+    this._morph?.destroy()
+    this._morph = null
     if (this._enterTimer !== null) {
       clearTimeout(this._enterTimer)
       this._enterTimer = null
@@ -6079,14 +6910,27 @@ class ApexMaps extends BaseChart {
     // for the first, so gating on it would leave two free routes to a licensed
     // representation. `mapMeta` is set before `_checkPremium` runs on every path
     // that can change the map, so the answer stays recomputable.
-    if (meta?.layout) use('gridLayout')
+    //
+    // A Dorling layout is the one grid-layout route the geometry cannot answer
+    // for while it loads: it is computed from the boundaries once they arrive,
+    // so the pending meta is the boundary pack's, which has no `layout`. The
+    // option answers instead, on the same "configured counts as used" rule as
+    // tiles and drilldown, so a keyless page is already due its watermark
+    // while the map is loading.
+    if (meta?.layout || layoutKind(config.geo?.layout) === 'dorling') use('gridLayout')
     else if (scenes.length) {
       // While a scene draws real boundaries or a drilled level, the geometry
       // on screen has no layout, but the story still draws one somewhere. Read
       // off the resolved scenes, which have already dropped a layout the map
-      // does not have, as drawing it would.
+      // does not have, as drawing it would. Every layout kind there is (the
+      // hex grid and the Dorling circles) is priced as a grid layout, so any
+      // scene layout counts, by kind, whether written as a name or as an
+      // options object. A layout kind priced otherwise has to be told apart
+      // here.
       const top = this._drillStack[0]?.mapMeta ?? meta
-      const layouts = this._storyResolution().states.some((s) => s.effectiveLayout !== null)
+      const layouts = this._storyResolution().states.some(
+        (s) => layoutKind(s.effectiveLayout) !== null,
+      )
       if (layouts || top?.layout) use('gridLayout')
     }
 
@@ -6309,13 +7153,56 @@ class ApexMaps extends BaseChart {
    * no pairs of shapes to interpolate between.
    */
   private _regionSetId(): string | undefined {
-    const id = (this.mapMeta?.layout as { of?: string } | undefined)?.of ?? this.mapId
+    const id =
+      (this.mapMeta?.layout as { of?: string } | undefined)?.of ?? this.mapId ?? this._inlineSetId()
     if (!id) return undefined
     // Canonical, because `resolveMap` hands back the id it was *asked* for.
     // `geo: { map: 'us' }` resolves to "us" while the layout it toggles with
     // names its pack as "us/states@10m", and comparing those two says the reader
     // changed to a different region set when they changed representation.
     return geoPack(id)?.id ?? id
+  }
+
+  /**
+   * Which geography's pixels the map on screen is drawn on, or null when it is
+   * not drawn on a flat geography's pixels at all (a globe, a hex grid, the
+   * circles of a globe). The boundaries and their Dorling circles agree here,
+   * which is what lets a toggle between them keep the camera.
+   */
+  private _drawnPixels(): string | null {
+    if (this._drawsDorling()) {
+      const { seeding } = this._dorling as DorlingState
+      return seeding.fromGlobe ? null : seeding.seedKey
+    }
+    if (this.mapMeta?.layout || !this.geo || this.viewport.isGlobeView) return null
+    return this._seedKey(this.viewport, this._regionSetId())
+  }
+
+  /** The region set token for inline geometry in `geo.map`; see `INLINE_SETS`. */
+  private _inlineSetId(): string | undefined {
+    const map = this.config.geo?.map
+    if (!map || typeof map !== 'object') return undefined
+    let token = INLINE_SETS.get(map)
+    if (!token) {
+      token = `inline:${++inlineSets}`
+      INLINE_SETS.set(map, token)
+    }
+    return token
+  }
+
+  /**
+   * The shapes on screen, then any morph in flight stopped.
+   *
+   * In that order: stopping a morph lands every region on its target, so
+   * capturing afterwards would start the next morph from where the last one
+   * was heading rather than from what the reader can see, a snap and then a
+   * flight back.
+   */
+  private _landMorph(): Map<string, string> | null {
+    const shapes = this._captureShapes()
+    this._morph?.destroy()
+    this._morph = null
+    return shapes
   }
 
   /** Every drawn region's path as it stands, by the key it joins on. */
@@ -6721,6 +7608,7 @@ class ApexMaps extends BaseChart {
     // started it, so it can still be mid-flight when the map is torn down.
     this._morph?.destroy()
     this._morph = null
+    this._dorling = null
     this.labels?.destroy()
     this.annotations?.destroy()
     this.legend?.destroy()

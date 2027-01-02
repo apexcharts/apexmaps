@@ -16,7 +16,7 @@
  */
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest'
 import ApexMaps from '../src/ApexMaps'
-import { LayoutMorph, ringsOf, resample } from '../src/renderers/LayoutMorph'
+import { LayoutMorph, MAX_POINTS, ringsOf, resample } from '../src/renderers/LayoutMorph'
 import type { MorphRing } from '../src/renderers/LayoutMorph'
 
 const BOX = {
@@ -259,6 +259,29 @@ describe('LayoutMorph', () => {
     expect(el.getAttribute('d')).toBe(BLOB)
   })
 
+  it('winds an island collapsing into the target the way the target winds', () => {
+    // The main ring is turned to the target's winding. An island left wound
+    // the source's way while it shrank into the middle cut a hole through
+    // the fill under the nonzero rule: white specks inside California and
+    // Florida for the length of a flight into their circles.
+    const twice = (ring: MorphRing) =>
+      ring.reduce((sum, a, i) => {
+        const b = ring[(i + 1) % ring.length]
+        return sum + a[0] * b[1] - b[0] * a[1]
+      }, 0)
+    const mainland = 'M0,0L40,0L40,40L0,40Z'
+    const island = 'M50,0L54,0L54,4L50,4Z'
+    const circle = 'M100,100L100,140L140,140L140,100Z'
+    expect(Math.sign(twice(ringsOf(mainland)![0]))).not.toBe(Math.sign(twice(ringsOf(circle)![0])))
+
+    const { el } = run(mainland + island, circle, 400)
+    frames.shift()?.(0)
+    frames.shift()?.(200)
+    const rings = ringsOf(el.getAttribute('d')!)!
+    expect(rings).toHaveLength(2)
+    expect(Math.sign(twice(rings[1]))).toBe(Math.sign(twice(rings[0])))
+  })
+
   it('reports done exactly once, however it ended', () => {
     const el = path()
     const onDone = vi.fn()
@@ -272,6 +295,57 @@ describe('LayoutMorph', () => {
     expect(onDone).toHaveBeenCalledTimes(1)
     morph!.destroy()
     expect(onDone).toHaveBeenCalledTimes(1)
+  })
+
+  describe('point cap', () => {
+    /** A ring of exactly MAX_SAMPLES vertices, so each pair moves 192 points. */
+    const polygon = (cx: number, sides = 192): string =>
+      Array.from({ length: sides }, (_, k) => {
+        const t = (k / sides) * 2 * Math.PI
+        return `${k ? 'L' : 'M'}${(cx + 10 * Math.cos(t)).toFixed(3)},${(10 * Math.sin(t)).toFixed(3)}`
+      }).join('') + 'Z'
+
+    const pairsOf = (count: number) =>
+      Array.from({ length: count }, (_, i) => {
+        const el = path()
+        const to = polygon(i * 30 + 5)
+        el.setAttribute('d', to)
+        return { el, from: polygon(i * 30), to }
+      })
+
+    it('swaps rather than morphs past MAX_POINTS in flight', () => {
+      // 3,142 county circles moving cost 25 ms a frame to build; past the cap
+      // the regions land on their new shapes at once, untouched.
+      const over = pairsOf(Math.floor(MAX_POINTS / 192) + 1)
+      expect(over.length * 192).toBeGreaterThan(MAX_POINTS)
+      expect(LayoutMorph.run({ pairs: over, duration: 400 })).toBeNull()
+      for (const pair of over) expect(pair.el.getAttribute('d')).toBe(pair.to)
+      expect(frames).toHaveLength(0)
+    })
+
+    it('still morphs a map just under the cap', () => {
+      const under = pairsOf(Math.floor(MAX_POINTS / 192))
+      expect(under.length * 192).toBeLessThanOrEqual(MAX_POINTS)
+      const morph = LayoutMorph.run({ pairs: under, duration: 400 })
+      expect(morph).not.toBeNull()
+      morph!.destroy()
+    })
+
+    it('counts the rings each side pads with, not only the main ones', () => {
+      // An island on one side is paired against a collapsed ring on the other,
+      // and it is drawn every frame like any other ring.
+      const islands = (cx: number) => polygon(cx) + polygon(cx + 1000)
+      // Over the cap counting both rings, under it counting the main ones only.
+      const count = Math.floor(MAX_POINTS / 384) + 1
+      expect(count * 192).toBeLessThan(MAX_POINTS)
+      const pairs = Array.from({ length: count }, (_, i) => {
+        const el = path()
+        const to = polygon(i * 30 + 5)
+        el.setAttribute('d', to)
+        return { el, from: islands(i * 30), to }
+      })
+      expect(LayoutMorph.run({ pairs, duration: 400 })).toBeNull()
+    })
   })
 
   it('pairs an island against the cell it collapses into', () => {
@@ -290,6 +364,32 @@ describe('LayoutMorph', () => {
     expect(Math.max(...xs) - Math.min(...xs)).toBeLessThan(0.02)
     expect(Math.max(...ys) - Math.min(...ys)).toBeLessThan(0.02)
     expect(Math.max(...xs)).toBeLessThan(30)
+  })
+
+  it('folds an unmatched island into the outline, not the middle', () => {
+    // Every ring is stroked, so an island collapsing to the middle of its
+    // region carried a white dot across the fill for the whole flight. On the
+    // outline it folds into the stroke already there, nearest where it was.
+    const twoRings = 'M100,100L140,102L138,140L102,138ZM200,200L210,200L210,210L200,210Z'
+    const { el } = run(HEX, twoRings, 400)
+    frames.shift()?.(0)
+    const [x, y] = ringsOf(el.getAttribute('d')!)![1][0]
+    const hex = ringsOf(HEX)![0]
+    const toOutline = Math.min(
+      ...hex.map((a, i) => {
+        const b = hex[(i + 1) % hex.length]
+        const [dx, dy] = [b[0] - a[0], b[1] - a[1]]
+        const t = Math.max(
+          0,
+          Math.min(1, ((x - a[0]) * dx + (y - a[1]) * dy) / (dx * dx + dy * dy)),
+        )
+        return Math.hypot(a[0] + t * dx - x, a[1] + t * dy - y)
+      }),
+    )
+    expect(toOutline).toBeLessThan(0.02)
+    // And on the side facing the island, which sits below and right of it.
+    expect(x).toBeGreaterThanOrEqual(10)
+    expect(y).toBeGreaterThanOrEqual(12)
   })
 })
 
@@ -319,7 +419,7 @@ describe('a layout toggle on a live map', () => {
     vi.unstubAllGlobals()
   })
 
-  const build = async (): Promise<ApexMaps> => {
+  const build = async (geo: Record<string, unknown> = {}): Promise<ApexMaps> => {
     // Both sides have to be registered, and the layout has to name the pack it
     // represents: that name is the only thing that says these are two pictures
     // of one region set. Inline geometry has no id, so it can never pair.
@@ -330,13 +430,29 @@ describe('a layout toggle on a live map', () => {
       cells: { A: [0, 0], B: [1, 0] },
     })
     const instance = new ApexMaps(el, {
-      chart: { height: 300 },
-      geo: { map: 'testOnly/pairbox' },
+      // A width too, or jsdom's box-less container leaves a plot one pixel wide
+      // and every shape on it a sliver no comparison can tell apart.
+      chart: { width: 600, height: 300 },
+      geo: { map: 'testOnly/pairbox', ...geo },
       series: [{ name: 'v', joinBy: ['code', 'key'], data: [{ key: 'A', value: 1 }] }],
     })
     await instance.render()
     return instance
   }
+
+  /** One turn of the stubbed frame clock, which is one painted frame of a morph. */
+  const frame = () => new Promise((resolve) => setTimeout(resolve, 0))
+
+  /** The mean of a path's first ring, in plot pixels. */
+  const middleOf = (d: string | null): [number, number] => {
+    const ring = ringsOf(d ?? '')![0]
+    const x = ring.reduce((sum, point) => sum + point[0], 0) / ring.length
+    const y = ring.reduce((sum, point) => sum + point[1], 0) / ring.length
+    return [x, y]
+  }
+
+  const featureD = () =>
+    el.querySelector<SVGPathElement>('path.apexmaps-feature')!.getAttribute('d')
 
   it('morphs between two representations of the same region set', async () => {
     // The regression this exists for: the two sides are compared by region set,
@@ -358,6 +474,83 @@ describe('a layout toggle on a live map', () => {
     // one turn of the timer queue per frame.
     for (let i = 0; i < 8; i++) await new Promise((resolve) => setTimeout(resolve, 0))
     expect(el.classList.contains('apexmaps--morphing')).toBe(false)
+  })
+
+  it('continues a second toggle from where the first had got to', async () => {
+    // Toggling back before the first flight lands has to start from the shape
+    // on screen. Stopping the first morph before capturing snapped every region
+    // onto its cell for one frame, then flew it back out from there.
+    map = await build()
+    await map.updateOptions({ geo: { map: 'testOnly/pairhex' } })
+    // Two frames: the first only starts the clock, the second paints a third
+    // of the way through.
+    await frame()
+    await frame()
+    expect(el.classList.contains('apexmaps--morphing')).toBe(true)
+    const mid = middleOf(featureD())
+
+    await map.updateOptions({ geo: { map: 'testOnly/pairbox' } })
+    expect(el.classList.contains('apexmaps--morphing')).toBe(true)
+    const start = middleOf(featureD())
+    expect(Math.hypot(start[0] - mid[0], start[1] - mid[1])).toBeLessThan(1)
+  })
+
+  it('exports the shapes a morph is heading for, not a frame of it', async () => {
+    // An export is asked for the map, and a file holding regions halfway
+    // between two representations has nothing left to finish them.
+    map = await build()
+    await map.updateOptions({ geo: { map: 'testOnly/pairhex' } })
+    await frame()
+    await frame()
+    const mid = featureD()
+    const exported = map.getSvgString()
+    expect(el.classList.contains('apexmaps--morphing')).toBe(false)
+    const landed = featureD()
+    expect(landed).not.toBe(mid)
+    expect(exported).toContain(`d="${landed}"`)
+    // Nothing is left running to move it again afterwards.
+    for (let i = 0; i < 6; i++) await frame()
+    expect(featureD()).toBe(landed)
+  })
+
+  it('takes the graticule and the sphere away under a layout, and puts them back', async () => {
+    // Both are lines of latitude and longitude, which a grid of cells does not
+    // have. Drawn through the layout's identity plane they were a stray
+    // rectangle, or, when the path came out empty, the geography view's lines
+    // left standing behind the cells.
+    map = await build({ graticule: { show: true }, sphere: { show: true } })
+    expect(el.querySelector('.apexmaps-graticule')).not.toBeNull()
+    expect(el.querySelector('.apexmaps-sphere')).not.toBeNull()
+
+    await map.updateOptions({ geo: { map: 'testOnly/pairhex' } })
+    expect(el.querySelector('.apexmaps-graticule')).toBeNull()
+    expect(el.querySelector('.apexmaps-sphere')).toBeNull()
+
+    await map.updateOptions({ geo: { map: 'testOnly/pairbox' } })
+    expect(el.querySelector('.apexmaps-graticule')).not.toBeNull()
+    expect(el.querySelector('.apexmaps-sphere')).not.toBeNull()
+  })
+
+  it('morphs the boundaries into their Dorling circles', async () => {
+    map = await build()
+    await map.updateOptions({ geo: { layout: 'dorling' } })
+    expect(el.classList.contains('apexmaps--morphing')).toBe(true)
+    for (let i = 0; i < 8; i++) await frame()
+    expect(el.classList.contains('apexmaps--morphing')).toBe(false)
+    expect(ringsOf(featureD() ?? '')![0]).toHaveLength(48)
+  })
+
+  it('morphs one inline map into its circles, which names no region set', async () => {
+    // Inline geometry has no id, so it is given a token of its own, kept by
+    // the object: the same object on both sides is the same regions.
+    map = new ApexMaps(el, {
+      chart: { width: 600, height: 300 },
+      geo: { map: BOX as never, keyField: 'code' },
+      series: [{ joinBy: ['code', 'key'], data: [{ key: 'A', value: 1 }] }],
+    })
+    await map.render()
+    await map.updateOptions({ geo: { layout: 'dorling' } })
+    expect(el.classList.contains('apexmaps--morphing')).toBe(true)
   })
 
   it('does not morph when animations are off', async () => {

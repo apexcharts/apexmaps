@@ -40,15 +40,19 @@ import type {
   ViewTransition,
 } from '../types'
 import type { AnnotationFilter } from '../components/Annotations'
-import type { SceneLayout, SceneState, StoryResolution } from './resolve'
+import type { DrawnLayout, SceneLayout, SceneState, StoryResolution } from './resolve'
+import { sameLayout } from '../core/Layout'
 
 /** How much of a scene change animates. */
 export type StoryMotion = 'cut' | 'brisk' | 'full'
 
 /** The live map, as far as a scene is concerned. */
 export interface StoryLive {
-  /** The layout the map is configured to draw, or null for real boundaries. */
-  layout: string | null
+  /**
+   * The layout the map is configured to draw, or null for real boundaries.
+   * May be an options object, so compare it with `sameLayout`.
+   */
+  layout: DrawnLayout | null
   /** The layout word the story last set, or null if it left `geo.layout` to decide. */
   layoutMarker: SceneLayout | null
   drillPath: readonly string[]
@@ -698,12 +702,14 @@ export class Story {
     // Phase 1: the level. The layout first, since it is a representation of
     // the top level and setting it climbs there; then the trail down.
     let live = host.live()
-    const levelChanged =
-      live.layout !== state.effectiveLayout || !sameKeys(live.drillPath, state.drillPath)
+    // Layouts by value: the options merge copies an object layout on every
+    // update, so the one the config holds is never the scene's own object.
+    const layoutChanged = !sameLayout(live.layout, state.effectiveLayout)
+    const levelChanged = layoutChanged || !sameKeys(live.drillPath, state.drillPath)
     // Laid over the config before the level changes, so the level arrives
     // drawn in the scene's series rather than redrawn into them afterwards.
     if (levelChanged && live.seriesOverlay !== state.series) host.setSeries(state.series, false)
-    if (live.layout !== state.effectiveLayout || live.layoutMarker !== state.layout) {
+    if (layoutChanged || !sameLayout(live.layoutMarker, state.layout)) {
       await host.setLayout(state.layout, motion === 'full' ? 'full' : 'cut')
       if (!alive()) return stale
     }
@@ -751,7 +757,7 @@ export class Story {
     if (host.busy()) return false
     const live = host.live()
     return (
-      live.layout === state.effectiveLayout &&
+      sameLayout(live.layout, state.effectiveLayout) &&
       sameKeys(live.drillPath, state.drillPath) &&
       sameKeys(live.selection, state.selection) &&
       live.seriesDrawn === state.series &&

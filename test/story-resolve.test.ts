@@ -262,7 +262,7 @@ describe('warnings', () => {
     expect(states[2].layout).toBe('hex')
     expect(warnings).toEqual([
       'story scene "b": no "square" layout exists for this map, so it keeps the previous layout.',
-      'story scene "c": layout 7 is not a layout name, so it keeps the previous layout.',
+      'story scene "c": layout 7 is not a layout name or options, so it keeps the previous layout.',
     ])
   })
 

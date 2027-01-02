@@ -997,59 +997,147 @@ export interface ChartOptions {
   events?: Partial<Record<ApexMapsEventName, (payload: never) => void>>
 }
 
+/**
+ * A Dorling cartogram: one circle per region, its area proportional to a value.
+ *
+ * ```js
+ * layout: {
+ *   type: 'dorling',
+ *   size: { field: 'votes', domain: [0, 60] },
+ *   name: 'Electoral votes',
+ * }
+ * ```
+ *
+ * **Where the size comes from.** The first region series in `series` (a
+ * choropleth or a pixel series, visible or not) is joined to the regions
+ * exactly as that series joins, with its `joinBy`, `fuzzyJoin` and
+ * `geo.keyField`, and each region's size is read off its row with
+ * `size.field`, which defaults to that series' `valueField`, then `'value'`. A
+ * string field missing from a row is read off the region's own properties
+ * instead, so a pack that carries a population works with no data at all. A
+ * function field is given the row, or the region's properties when it has no
+ * row. `normalizeBy` is never applied: a size is an amount, not a rate. So a
+ * map can be coloured by one number and sized by another, with the colour
+ * series supplying both.
+ *
+ * A region with no size value, or a negative one, is still drawn, at the
+ * smallest size, and the debug notes say how many: dropping it would lose the
+ * region from the map and from the morph. A zero is drawn at the same
+ * smallest size without a note, and reads as 0 in the tooltip and the table.
+ *
+ * A region outside the box the map is fitted to (`geo.view.fit`, or the bounds
+ * the pack recommends, such as metropolitan France for `'fr'`) has no circle,
+ * because the circles are packed inside that box; the debug notes name it.
+ *
+ * Clicking a colour class in the legend dims its circles, as on any other map.
+ * It does not resize them: moving every circle on a legend click would lose the
+ * reader's place.
+ */
+export interface DorlingLayoutOptions {
+  type: 'dorling'
+  /**
+   * The same object a bubble series takes. `field` defaults to the size
+   * series' `valueField`, then `'value'`; `scale`, `range` and `domain` keep
+   * their bubble meanings, with `range` as `[minRadius, maxRadius]` in pixels at
+   * the size the map opened at.
+   *
+   * Left out, the range is worked out so the circles cover about half the area
+   * the regions they stand for cover (less on a map of thousands of regions),
+   * from zero, so a circle's area stays proportional to its value. The domain
+   * is `[0, largest value]`: pass one to keep sizes comparable across data
+   * updates. No circle is drawn smaller than 1.5 px, so a zero is still a mark
+   * a reader can find.
+   */
+  size?: SizeOptions
+  /**
+   * Empty space between neighbouring circles, in pixels at the size the map
+   * opened at. Default 1, or 0.5 on a map of 2,000 regions or more.
+   */
+  gap?: number
+  /**
+   * What the size measures, such as `'Electoral votes'`. Titles the size
+   * legend, the tooltip row and the data table column, and names the size in
+   * the accessible description. Default: `size.field` when it is a string,
+   * else the size series' `name` when the size is that series' own value,
+   * else `locale.dorling.size`.
+   */
+  name?: string
+}
+
+/**
+ * Everything `geo.layout` accepts: the real boundaries (`null`), a hex grid,
+ * or a Dorling cartogram by its short name or with options. One type, so any
+ * other option that chooses a representation takes exactly what this does.
+ */
+export type LayoutOption = 'hex' | 'dorling' | DorlingLayoutOptions | null
+
 export interface GeoOptions {
   map?: MapSource | null
   /**
-   * Draw the region set as a grid of equal cells instead of its real
-   * boundaries: a hex tile map, also called a honeycomb or tilegram.
+   * Draw the region set as something other than its real boundaries: a grid of
+   * equal cells, or one circle per region sized by a value.
    *
    * ```js
-   * geo: { map: 'us', layout: 'hex' }     // one hexagon per state
-   * geo: { map: 'us/states@hex' }         // the same thing, named directly
+   * geo: { map: 'us', layout: 'hex' }       // one hexagon per state
+   * geo: { map: 'us/states@hex' }           // the same thing, named directly
+   * geo: { map: 'us', layout: 'dorling' }   // one circle per state, sized by the data
+   * geo: { map: 'us', layout: { type: 'dorling', size: { field: 'votes' }, name: 'Electoral votes' } }
    * ```
    *
-   * A cartogram, not geography. Reach for it when the story is about people,
-   * votes or money and land area is actively misleading, or when every unit
-   * needs to be legible including the ones too small to see on a real map. The
-   * cost is that a reader who does not already know the country cannot navigate
-   * it, so it is a poor default and a strong deliberate choice.
+   * Both are cartograms, not geography. Reach for one when the story is about
+   * people, votes or money and land area is actively misleading, or when every
+   * unit needs to be legible including the ones too small to see on a real map.
+   * The cost is that a reader who does not already know the country navigates
+   * it less easily, so it is a poor default and a strong deliberate choice.
    *
-   * The layout resolves independently of the boundaries and is roughly fifty
-   * times smaller, so this form does not download geometry it never draws.
-   * Layouts exist for a subset of the packs; `ApexMaps.listMaps()` shows which,
-   * and an unavailable one is an error rather than a silent fall back to real
-   * boundaries, which would look like the option had been ignored.
+   * **`'hex'`** makes every region the same size, which answers "which region
+   * is loud". The layout resolves independently of the boundaries and is
+   * roughly fifty times smaller, so this form does not download geometry it
+   * never draws. Layouts exist for a subset of the packs; `ApexMaps.listMaps()`
+   * shows which, and an unavailable one is an error rather than a silent fall
+   * back to real boundaries, which would look like the option had been ignored.
+   * Only `'hex'` is named here, because that is what ships. Square grids are
+   * supported by the generator and reachable through `ApexMaps.registerLayout()`
+   * with `grid: 'square'`; there is no built-in square layout to name yet.
    *
-   * Turning this on or off through `updateOptions` **morphs** between the two,
-   * region by region, rather than swapping them. That is the answer to the cost
-   * above: a reader who cannot navigate a cartogram can navigate the map it grew
-   * out of, and watching each region walk to its cell is how they learn which
-   * cell is which. It runs off `chart.animations`, so `enabled: false` turns it
-   * off with everything else, and it stands down on its own above the motion
-   * budget, where per-frame vertex work would cost frames.
+   * **`'dorling'`**, the standard cartographic name, makes each region's
+   * *area* the value, which answers "how much". Every region becomes a circle
+   * packed without overlap as near as it can get to where the region is. It is
+   * computed from whatever boundaries are loaded, so it works on every pack and
+   * on registered or inline geometry. See {@link DorlingLayoutOptions} for where
+   * the size comes from. Regions the projection cannot place (the US
+   * territories under `'albersUsa'`) are left out and named in the debug notes.
    *
-   * A grid has no geography, so while a layout is drawn `geo.projection`,
-   * `geo.view.fit` and `geo.tiles` stand down in favour of the layout's own
-   * plane and framing: written for the real map (a conic, a box round the main
-   * islands, web-mercator tiles), they would flip the grid, frame empty space or
-   * draw under cells they do not line up with. They are kept, and apply again
-   * the moment the layout is switched off. `geo.view.padding` applies to both.
-   * This holds however the grid is reached: `layout: 'hex'`, a layout id in
-   * `map`, or a layout added with `ApexMaps.registerLayout()`, whose own
-   * projection and framing are set by passing `meta.projection` or
-   * `meta.bounds` there. A layout change through `updateOptions` returns the
-   * camera to the new view's fit, easing alongside the morph.
+   * Turning a layout on or off through `updateOptions` **morphs** between the
+   * two, region by region, rather than swapping them. That is the answer to the
+   * cost above: a reader who cannot navigate a cartogram can navigate the map
+   * it grew out of, and watching each region walk to its place is how they
+   * learn which shape is which. It runs off `chart.animations`, so
+   * `enabled: false` turns it off with everything else, and it stands down on
+   * its own above the motion budget, or past about 40,000 points in flight (a
+   * county map), where per-frame vertex work would cost frames.
    *
-   * Only `'hex'` here, because that is what ships. Square grids are supported by
-   * the generator and reachable through `ApexMaps.registerLayout()` with
-   * `grid: 'square'`; there is no built-in square layout to name yet.
+   * A grid has no geography, so while a hex layout is drawn `geo.projection`
+   * and `geo.view.fit` stand down in favour of the layout's own plane and
+   * framing: written for the real map (a conic, a box round the main islands),
+   * they would flip the grid or frame empty space. This holds however the grid
+   * is reached: `layout: 'hex'`, a layout id in `map`, or a layout added with
+   * `ApexMaps.registerLayout()`, whose own projection and framing are set by
+   * passing `meta.projection` or `meta.bounds` there. A Dorling layout keeps
+   * them instead, because they decide where each region is and so where its
+   * circle is seeded: the circles land on the pixels the geography would have
+   * covered. Under any layout `geo.tiles`, `geo.graticule` and `geo.sphere`
+   * stand down, since none of them line up with cells or circles, and all of
+   * them apply again the moment the layout is switched off. `geo.view.padding`
+   * applies to both. A layout change through `updateOptions` returns the camera
+   * to the new view's fit, easing alongside the morph.
    *
    * Licensed feature: works without a key for evaluation, with a watermark.
    * Naming a layout id directly (`map: 'us/states@hex'`) or registering your own
    * through `ApexMaps.registerLayout()` is the same feature and is gated the
    * same way.
    */
-  layout?: 'hex' | null
+  layout?: LayoutOption
   /** TopoJSON object name, when the topology holds several. */
   object?: string
   keyField?: string
@@ -1058,14 +1146,16 @@ export interface GeoOptions {
   repairWinding?: boolean
   /**
    * How lon/lat becomes the plane. Unset, the pack's recommendation, then
-   * `'equalEarth'`. Ignored while a grid layout is drawn (see `layout`).
+   * `'equalEarth'`. Ignored while a hex layout is drawn; a Dorling layout
+   * places its circles where this projection puts each region (see `layout`).
    */
   projection?: ProjectionName | ProjectionSpec
   view?: {
     /**
      * What the initial view frames: the data, the whole sphere, nothing, or a
-     * `[west, south, east, north]` box. Ignored while a grid layout is drawn,
-     * which is framed by its own cells (see `layout`).
+     * `[west, south, east, north]` box. Ignored while a hex layout is drawn,
+     * which is framed by its own cells; a Dorling layout is framed by the same
+     * box as the geography (see `layout`).
      */
     fit?: 'data' | 'world' | 'none' | BBox4
     padding?: Padding
@@ -1447,6 +1537,17 @@ export interface LocaleOptions {
    * it shows. Default `'Circle sizes: {sizes}'`.
    */
   sizeLegend?: string
+  /** What a Dorling layout says about itself (see `geo.layout`). */
+  dorling?: {
+    /**
+     * Added to the accessible description. `{name}` is what the circles
+     * measure. Default
+     * `'Regions are drawn as circles sized by {name}, placed near their region but not on it.'`
+     */
+    description?: string
+    /** `{name}`, the tooltip row and the table column when nothing names the size. Default `'Size'`. */
+    size?: string
+  }
   /** Announced to screen readers after a drill down or up. */
   drilldown?: {
     /**
