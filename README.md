@@ -48,7 +48,7 @@ classification, legend, label or tooltip configuration: the defaults are meant t
 | Story | `story`&nbsp;†: a list of scenes, each a whole map state (view, drill trail, layout, series, selection, which annotations show), stepped by the page's scroll, by controls on the map, by PageUp and PageDown, by autoplay or through `map.story`. Latest wins: a fling past five steps or a reversal mid drill lands exactly on the scene last asked for, and reduced motion lands the same scene as a cut. A deep link keeps the scene in the URL. The scene schema is provisional in 1.x. Ships as the opt-in [`apexmaps/story`](#opt-in-modules) module |
 | Components | Classed, gradient and nested-circle legends with a hover marker that tracks the pointer along the bar, HTML tooltips with edge flipping, collision-avoiding labels that take light or dark text from the region under them (or from the halo you set), editorial annotations&nbsp;† |
 | Accessibility | ARIA roles, auto-generated description, roving-tabindex keyboard navigation, live-region announcements that name and format each area the way the default tooltip does, through `tooltip.valueFormatter` (or as `a11y.announcementFormatter` writes them), optional data table, `prefers-reduced-motion`, and every string the map writes itself (zoom buttons, story controls, breadcrumb, table headings, announcements) translatable through `locale` |
-| Platform | TypeScript source with a discriminated `Series` union, ESM / UMD / IIFE builds, emitted declarations, SSR-safe import, 82 kB gzipped core |
+| Platform | TypeScript source with a discriminated `Series` union, ESM / UMD / IIFE builds, emitted declarations, SSR-safe import, a 118 kB gzipped core, and scenes (14 kB) and columns and spikes (15 kB) as [opt-in modules](#opt-in-modules) that a page without them never downloads |
 | Frameworks | [`react-apexmaps`](wrappers/react), [`vue-apexmaps`](wrappers/vue) and [`ngx-apexmaps`](wrappers/angular), typed against this package's own options |
 
 † Licensed feature. It works without a key so you can evaluate it, with a watermark on the map. See
@@ -879,13 +879,13 @@ whose view a pack carries.
 ## Development
 
 ```sh
-npm test                # vitest, 682 tests, including the real geometry packs and perf invariants
+npm test                # vitest, including the real geometry packs and perf invariants
 npm run test:coverage
 npm run lint
 npm run typecheck
 npm run format          # prettier, config matches apexcharts-js
 npm run build           # rollup bundles + tsc declarations (cleans dist/ first)
-npm run check:size      # fail if a bundle crosses the 150 kB gzipped budget
+npm run check:size      # fail if a bundle crosses its gzipped budget (core 150 kB, story 15.5, elevation 16)
 npm run check:license   # drive the BUILT bundle through licence enforcement (gates publishing)
 npm run check:geo       # verify the geo/ dataset and the library agree (gates publishing)
 npm run check:layout    # score every hand-authored hex layout against its boundary pack

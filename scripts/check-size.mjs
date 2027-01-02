@@ -31,14 +31,18 @@ const ADDON_BUDGET = 3 * 1024
 
 /*
  * Module budgets follow one rule: the largest of the three formats measured,
- * plus 0.5 kB, rounded up to the next 0.5 kB.
+ * plus 0.5 kB, rounded up to the next 0.5 kB. The story module is the one
+ * exception, below.
  */
 
 /**
  * Story module: measured 14.0 kB gzipped on 2027-01-02 (min.js; esm and cjs 13.9), with the
- * story code moved out of the core, which measured 128.9 kB that day.
+ * story code moved out of the core, which measured 128.9 kB that day. The rule gives 14.5 kB,
+ * which left half a kilobyte for a module whose scene schema is provisional and still growing,
+ * so it was raised to 15.5 kB the same day, by decision: the next scene feature should not
+ * arrive as a failed build.
  */
-const STORY_BUDGET = 14.5 * 1024
+const STORY_BUDGET = 15.5 * 1024
 
 /**
  * Elevation module: measured 15.1 kB gzipped on 2027-01-02 (min.js; esm and cjs 15.0), with
