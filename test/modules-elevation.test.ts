@@ -159,13 +159,13 @@ describe('without the elevation module', () => {
     expect(used).not.toContain('elevation')
   })
 
-  it('still tilts to an explicit geo.view.tilt, which is core and free', async () => {
+  it('still tilts to an explicit geo.view.tilt, which is core, and still gates it', async () => {
     const map = make(
       options([{ ...PIXEL, height: undefined }], { geo: { map: GEO, view: { tilt: 20 } } }),
     )
     await map.render()
     expect(map.viewport.tilt).toBe(20)
-    expect(internals(map)._configPremium()).not.toContain('elevation')
+    expect(internals(map)._configPremium()).toContain('elevation')
   })
 
   it('skips a spike series, says so, and gates nothing', async () => {

@@ -509,6 +509,11 @@ class ApexMaps extends BaseChart {
   private readonly _attached = new Map<ModuleName, ApexMapsModule<ModuleName, any, any>>()
   /** Modules found on an incompatible contract, for `_warnModules`. */
   private readonly _moduleMismatch = new Map<ModuleName, ApexMapsModule<ModuleName, any, any>>()
+  /** Compatible modules whose `attach` threw on this map, with the error, for `_warnModules`. */
+  private readonly _moduleFailure = new Map<
+    ModuleName,
+    { module: ApexMapsModule<ModuleName, any, any>; message: string }
+  >()
   /** Releases this map's use of each module stylesheet, by module: one use per module per map. */
   private readonly _moduleCss = new Map<ModuleName, () => void>()
 
@@ -1451,8 +1456,11 @@ class ApexMaps extends BaseChart {
     // or its shadow root, which a head stylesheet never reaches), once per
     // root. The last map destroyed in that root removes it.
     if (!this._releaseCss) this._releaseCss = injectStyle(this.element, 'apexmaps-styles', css)
-    // Each module's sheet follows the core sheet, in the same root.
-    for (const [name, module] of this._attached) this._injectModuleCss(name, module)
+    // Each module's sheet follows the core sheet, in the same root; not for a
+    // module whose `attach` threw, which draws nothing here.
+    for (const [name, module] of this._attached) {
+      if (!this._moduleFailure.has(name)) this._injectModuleCss(name, module)
+    }
     this.element.classList.add('apexmaps')
     this._applyTheme()
     this._applyStateVars()
@@ -2014,7 +2022,7 @@ class ApexMaps extends BaseChart {
           // as an unknown type is, and the note says what to load.
           const elevation = this._elevationRuntime
           if (!elevation) {
-            if (!this._moduleMismatch.has('elevation')) {
+            if (!this._moduleExplained('elevation')) {
               this.warnings.push(moduleNote({ kind: 'spike', index: i }))
             }
             break
@@ -2040,7 +2048,7 @@ class ApexMaps extends BaseChart {
           const height = cfg.height
           if (
             !elevation &&
-            !this._moduleMismatch.has('elevation') &&
+            !this._moduleExplained('elevation') &&
             (height === true || (typeof height === 'object' && height !== null))
           ) {
             this.warnings.push(moduleNote({ kind: 'height', index: i }))
@@ -6867,15 +6875,28 @@ class ApexMaps extends BaseChart {
     for (const module of this._moduleMismatch.values()) {
       this.warnings.push(moduleNote({ kind: 'mismatch', module, core: VERSION }))
     }
+    for (const { module, message } of this._moduleFailure.values()) {
+      this.warnings.push(moduleNote({ kind: 'failed', module, message }))
+    }
     // Scenes with no story module: the map draws the page's own options. A
-    // mismatched copy says so itself, above.
+    // mismatched or failed copy says so itself, above.
     if (
       !this._storyRuntime &&
-      !this._moduleMismatch.has('story') &&
+      !this._moduleExplained('story') &&
       hasScenes(this._baseConfig.story)
     ) {
       this.warnings.push(moduleNote({ kind: 'scenes' }))
     }
+  }
+
+  /**
+   * Whether a module's absence from this map is already explained by a note of
+   * its own (a copy on another contract, or one whose `attach` threw), so the
+   * "not registered" note, which would tell the page to add what it has, is
+   * left out.
+   */
+  private _moduleExplained(name: ModuleName): boolean {
+    return this._moduleMismatch.has(name) || this._moduleFailure.has(name)
   }
 
   /**
@@ -6895,11 +6916,23 @@ class ApexMaps extends BaseChart {
         continue
       }
       this._moduleMismatch.delete(name)
+      // Recorded before the attempt, so a module whose `attach` throws is not
+      // tried again, and does not throw again, on every later pass.
       this._attached.set(name, found.module)
-      if (name === 'story') {
-        this._storyRuntime = (found.module as StoryModule).attach(this._storyMapHost())
-      } else {
-        this._elevationRuntime = (found.module as ElevationModule).attach(this._elevationHost())
+      try {
+        if (name === 'story') {
+          this._storyRuntime = (found.module as StoryModule).attach(this._storyMapHost())
+        } else {
+          this._elevationRuntime = (found.module as ElevationModule).attach(this._elevationHost())
+        }
+      } catch (error) {
+        // The map draws without it, as it would with the module missing,
+        // rather than the render going down with it. The note says why.
+        if (name === 'story') this._storyRuntime = null
+        else this._elevationRuntime = null
+        const message = error instanceof Error ? error.message : String(error)
+        this._moduleFailure.set(name, { module: found.module, message })
+        continue
       }
       attached = true
       // Mounted already: the sheet goes in now, else `_mountShell` adds it.
@@ -7064,25 +7097,25 @@ class ApexMaps extends BaseChart {
       .map((series) => ({ ...series, type: series.type ?? config.chart.type ?? 'choropleth' }))
     const allSeries = [...(config.series ?? []), ...sceneSeries] as Series[]
 
-    // A third dimension: marks standing off the map, which only the elevation
-    // module draws, so only counted while it is there (see `core/premium`).
-    // Configured, not drawn, like every gate here: pixel columns under a tilt
-    // (including `'auto'` resolving to 35 because a pixel series has height),
-    // a pixel series with height on a globe, or spikes asked to stand radially
-    // off one. Never on what is in view, or the watermark would come and go as
-    // a globe turns. A tilted view with nothing standing on it is free, and so
-    // are spikes standing up the screen, anywhere: a point magnitude mark, as
-    // a bubble is. A story scene's series count from the first scene on, as
-    // for every other gate, so the tilt is asked of the configured series and
-    // every scene's together.
+    // A third dimension (see `core/premium`). Configured, not drawn, like every
+    // gate here, and never on what is in view, or the watermark would come and
+    // go as a globe turns. A tilted view is gated whether or not the elevation
+    // module is registered, because the core draws the tilt: any tilt the map
+    // resolves to above 0. A globe and a tile underlay refuse a tilt, so they
+    // resolve to 0 and stay free, and `'auto'` resolves above 0 only once the
+    // module stands columns up. The marks themselves (a pixel series with
+    // height on a globe, spikes standing radially off one) only the module
+    // draws, so the module answers for them. Spikes standing up the screen are
+    // free anywhere: a point magnitude mark, as a bubble is. A story scene's
+    // series count from the first scene on, as for every other gate, so the
+    // tilt is asked of the configured series and every scene's together.
     const drawn = this._drawnProjection(meta)
     const globe = isGlobe(typeof drawn === 'string' ? drawn : (drawn?.name ?? ''))
     const typed = allSeries
       .filter((series) => !!series && typeof series === 'object')
       .map((series) => ({ ...series, type: series.type ?? config.chart.type ?? 'choropleth' }))
-    if (
-      this._elevationRuntime?.premium(typed as Series[], this._resolveTilt(meta, allSeries), globe)
-    ) {
+    const tilt = this._resolveTilt(meta, allSeries)
+    if (tilt > 0 || this._elevationRuntime?.premium(typed as Series[], tilt, globe)) {
       use('elevation')
     }
 

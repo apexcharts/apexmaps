@@ -90,8 +90,9 @@ ApexMaps.use(story, elevation) // or one at a time
 - **Without it the map still draws**, without that feature: a `story` with scenes draws the page's
   own options, with no scenes and no controls, and `map.story` is `null`; a pixel series with
   `height` draws flat dots and `geo.view.tilt: 'auto'` stays 0 (a numeric tilt still tilts, since
-  the tilt itself is core); a spike series is skipped. The dev diagnostics give the exact import
-  line and script file. No error, and no watermark for a feature that was not drawn.
+  the tilt itself is core, and is licensed as `elevation` either way); a spike series is skipped.
+  The dev diagnostics give the exact import line and script file. No error, and no watermark for a
+  feature that was not drawn.
 - **One release.** A module carries no copy of the core: it reaches the map through a narrow
   interface the core hands it. Load it from the same ApexMaps release as the core; a copy built for
   an incompatible core is not used, and the dev diagnostics say so.
@@ -381,8 +382,8 @@ levels, since columns ride the zoom like the ground.
 Columns grow out of the ground in a ripple when `chart.animations.entrance` is on, and tween to
 new heights on `updateSeries` or a legend toggle. Past 4,000 faces, or under
 `prefers-reduced-motion`, they change height without moving, and an export always writes the
-settled heights. The columns are licensed, as `elevation` (see Licensing); a tilted view with
-nothing standing on it is free.
+settled heights. The columns and the tilt are licensed, as `elevation` (see Licensing), the tilt
+even with nothing standing on it.
 [columns.html](examples/columns.html) puts tilt, shape and `per` on controls.
 
 On an orthographic globe there is no tilt, since the globe is already seen from the side, so a
@@ -837,7 +838,7 @@ survives the next one.
 | Flat fills, in every scale and palette | Pattern fills (`fill: { pattern }`) and image fills (`fill: { image }`) |
 | PNG and SVG export | Presentation mode, map-to-chart morphing, time playback, the WebGL tier *(not built yet)* |
 | The accessibility layer | Raster tile underlay (`geo.tiles`) |
-| Flat maps seen from straight above or tilted (`geo.view.tilt` alone), and the orthographic globe | A third dimension, counted when the elevation module is registered and draws it: columns under a tilt (`type: 'pixel'` with `height`), and marks standing off a globe (pixel `height`, or spikes with `direction: 'radial'`) |
+| Flat maps seen from straight above, and the orthographic globe | A third dimension: a tilted view (`geo.view.tilt`, with or without the elevation module), and, when the elevation module is registered and draws them, columns (`type: 'pixel'` with `height`) and marks standing off a globe (pixel `height`, or spikes with `direction: 'radial'`) |
 
 Without a valid key the licensed features **still work, in full, with a watermark on the map**. That
 is deliberate: evaluate the thing before paying for it, in your own app, with your own data. A valid

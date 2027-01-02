@@ -5,6 +5,10 @@ import ApexMaps from '../src/ApexMaps'
 import { PREMIUM_FEATURES } from '../src/core/premium'
 import type { PremiumFeature } from '../src/core/premium'
 import { LicenseManager } from 'apex-commons'
+import { installModule } from '../src/modules/contract'
+import { resetModules } from '../src/modules/registry'
+import { story } from '../src/story'
+import { elevation } from '../src/elevation'
 
 /**
  * Every licensed feature is actually gated, and nothing else is.
@@ -118,12 +122,8 @@ const ACTIVATES: Partial<Record<PremiumFeature, Record<string, unknown>>> = {
       },
     ],
   },
-  // Marks standing off the map: radial spikes on a globe. A tilted view with
-  // nothing standing on it is free (the tilt is core; the marks are the module's).
-  elevation: {
-    geo: { map: BOX, projection: 'orthographic' },
-    series: [{ type: 'spike', direction: 'radial', data: [{ lon: 5, lat: 5, value: 3 }] }],
-  },
+  // A tilt on a plain choropleth: the third dimension is the view, not the series.
+  elevation: { geo: { map: BOX, view: { tilt: 20 } } },
   linkGroup: { link: { group: 'group-1' } },
   patternFill: {
     series: [
@@ -160,7 +160,7 @@ const TURNS_OFF: Partial<Record<PremiumFeature, Record<string, unknown>>> = {
   clustering: { series: BASE.series },
   customProjection: { geo: { projection: 'mercator' } },
   drilldown: { series: BASE.series },
-  elevation: { series: BASE.series },
+  elevation: { geo: { view: { tilt: 0 } } },
   gridLayout: { geo: { map: BOX } },
   hexbin: { series: BASE.series },
   imageFill: { series: BASE.series },
@@ -407,13 +407,45 @@ describe('premium gating', () => {
       map.destroy()
     })
 
-    it('leaves an explicit tilt alone free: the view is core, the marks are the module', async () => {
+    it('gates an explicit tilt with nothing standing on it', async () => {
       const map = new ApexMaps(el, { ...BASE, geo: { map: BOX, view: { tilt: 20 } } } as never)
       await map.render()
       expect(map.viewport.tilt).toBe(20)
-      expect([...(map as unknown as { _premiumUsed: Set<string> })._premiumUsed]).toEqual([])
-      expect(el.querySelector(WATERMARK)).toBeNull()
+      expect([...(map as unknown as { _premiumUsed: Set<string> })._premiumUsed]).toEqual([
+        'elevation',
+      ])
+      expect(el.querySelector(WATERMARK)).not.toBeNull()
       map.destroy()
+    })
+
+    describe('without the elevation module', () => {
+      beforeEach(() => resetModules())
+      afterEach(() => {
+        resetModules()
+        installModule(story)
+        installModule(elevation)
+      })
+
+      it('still gates an explicit tilt, which the core draws', async () => {
+        const map = new ApexMaps(el, { ...BASE, geo: { map: BOX, view: { tilt: 20 } } } as never)
+        await map.render()
+        expect(map.viewport.tilt).toBe(20)
+        expect([...(map as unknown as { _premiumUsed: Set<string> })._premiumUsed]).toEqual([
+          'elevation',
+        ])
+        expect(el.querySelector(WATERMARK)).not.toBeNull()
+        map.destroy()
+      })
+
+      it('does not gate height it draws flat, nor the auto tilt that stays 0', async () => {
+        const map = new ApexMaps(el, { ...BASE, series: [{ ...PIXEL, height: true }] } as never)
+        await map.render()
+        expect(map.viewport.tilt).toBe(0)
+        expect([...(map as unknown as { _premiumUsed: Set<string> })._premiumUsed]).toEqual([
+          'pixelMap',
+        ])
+        map.destroy()
+      })
     })
 
     it('leaves a flat pixel map under pixelMap alone', async () => {

@@ -71,8 +71,9 @@ export type ModuleNote =
   | { kind: 'height'; index: number }
   | { kind: 'spike'; index: number }
   | { kind: 'mismatch'; module: ApexMapsModule<ModuleName, any, any>; core: string }
+  | { kind: 'failed'; module: ApexMapsModule<ModuleName, any, any>; message: string }
 
-/** The exact warning text for a missing or mismatched module. */
+/** The exact warning text for a missing, mismatched or failed module. */
 export function moduleNote(note: ModuleNote): string {
   switch (note.kind) {
     case 'scenes':
@@ -84,6 +85,10 @@ export function moduleNote(note: ModuleNote): string {
     case 'mismatch': {
       const m = note.module
       return `apexmaps/${m.name} ${m.version} was built for module contract ${m.contract}, and this ApexMaps ${note.core} needs contract ${MODULE_CONTRACT}, so it is not used and ${WITHOUT[m.name]}. Load the ${m.name} module from the same ApexMaps release.`
+    }
+    case 'failed': {
+      const m = note.module
+      return `apexmaps/${m.name} ${m.version} failed to attach to this map (${note.message}), so ${WITHOUT[m.name]}. This is a bug in ApexMaps; please report it with this message.`
     }
   }
 }

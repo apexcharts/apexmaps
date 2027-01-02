@@ -162,6 +162,55 @@ describe('finding a module', () => {
     )
   })
 
+  it('draws without a compatible module whose attach throws, says why once, and never retries it', async () => {
+    const attach = vi.fn(() => {
+      throw new Error('boom')
+    })
+    const broken = Object.freeze({ ...story, version: '0.0.2', attach }) as typeof story
+    ApexMaps.use(broken)
+    const root = host()
+    const map = make(root, {
+      ...(OPTIONS as object),
+      story: { scenes: [{ id: 'a' }, { id: 'b' }] },
+    } as never)
+    await expect(map.render()).resolves.toBe(map)
+    expect(attach).toHaveBeenCalledTimes(1)
+    expect(map.story).toBeNull()
+    expect(root.querySelector('path')).not.toBeNull()
+    const notes = map.warnings.filter((w) => w.includes('apexmaps/story'))
+    expect(notes).toEqual([
+      'apexmaps/story 0.0.2 failed to attach to this map (boom), so the map draws without scenes. This is a bug in ApexMaps; please report it with this message.',
+    ])
+    // The failure explains the absence, so the page is not told to add what it has.
+    expect(map.warnings.some((w) => w.includes('is not registered'))).toBe(false)
+    expect(document.getElementById('apexmaps-styles-story')).toBeNull()
+    // Not tried again on later passes, so it cannot throw on every update.
+    await map.updateOptions({})
+    expect(attach).toHaveBeenCalledTimes(1)
+    expect(map.warnings.filter((w) => w.includes('failed to attach'))).toHaveLength(1)
+  })
+
+  it('draws a spike map without an elevation module whose attach throws', async () => {
+    const broken = Object.freeze({
+      ...elevation,
+      version: '0.0.3',
+      attach: () => {
+        throw new TypeError('no host')
+      },
+    }) as typeof elevation
+    ApexMaps.use(broken)
+    const map = make(host(), {
+      geo: { map: BOX as never },
+      series: [{ type: 'spike', data: [{ lon: 4, lat: 4, value: 2 }] }],
+    } as never)
+    await expect(map.render()).resolves.toBe(map)
+    expect(map.series).toHaveLength(0)
+    expect(map.warnings.join('\n')).toContain(
+      'apexmaps/elevation 0.0.3 failed to attach to this map (no host), so the map draws without columns and spikes.',
+    )
+    expect(map.warnings.some((w) => w.includes('is a spike series, but'))).toBe(false)
+  })
+
   it('picks up a module registered after the map, on the next updateOptions', async () => {
     const map = make()
     await map.render()
