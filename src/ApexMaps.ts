@@ -962,8 +962,12 @@ class ApexMaps extends BaseChart {
    * A `geo.map` that already names a layout is drawn as that layout. Resolving
    * the pack it is a layout of instead would quietly rewrite what the caller
    * asked for, so `_layoutNotes` says so and nothing is replaced.
+   *
+   * @param cold Solve from the seeds alone, never from the circles on screen:
+   *   for a story scene, which has to land on the packing a map opened on it
+   *   draws, whichever scene the reader arrived from.
    */
-  private _applyDorling(): void {
+  private _applyDorling(cold = false): void {
     const layout = dorlingLayout(this.config.geo?.layout)
     if (!layout || !this.geo || !this.viewport.path || this.mapMeta?.layout) {
       this._dorling = null
@@ -977,7 +981,7 @@ class ApexMaps extends BaseChart {
     }
     // Warm from the last solve when it was made on the same seeds and the same
     // circles, which is what keeps a circle where the reader last saw it.
-    const previous = this._dorling
+    const previous = cold ? null : this._dorling
     const warm =
       previous &&
       previous.seeding.seedKey === seeding.seedKey &&
@@ -995,11 +999,14 @@ class ApexMaps extends BaseChart {
    * rule. Nothing happens when the sizes come out the same, which is every
    * update that only recolours, so a colour change never moves a circle.
    *
+   * @param cold Solve from the seeds rather than warm, for a story scene (see
+   *   `_applyDorling`). The circles still morph from where they were, since
+   *   the shapes on screen are captured apart from the solve.
    * @returns Null when the circles stayed as they were. Otherwise the shapes
    *   that were on screen, captured before the swap and before any morph in
    *   flight was landed, for the caller to morph from once it has drawn.
    */
-  private _syncDorling(): { from: Map<string, string> | null } | null {
+  private _syncDorling(cold = false): { from: Map<string, string> | null } | null {
     const layout = dorlingLayout(this.config.geo?.layout)
     const state = this._drawsDorling() ? this._dorling : null
     if (!layout || !state) return null
@@ -1021,7 +1028,7 @@ class ApexMaps extends BaseChart {
     // A morph in flight holds the paths it is writing, and would go on writing
     // its old targets over the new circles.
     const from = this._landMorph()
-    this._placeDorling(layout, state.seeding, sizing, state, started)
+    this._placeDorling(layout, state.seeding, sizing, cold ? null : state, started)
     return { from }
   }
 
@@ -1058,10 +1065,20 @@ class ApexMaps extends BaseChart {
           `as the "${view.projectionName}" projection draws the map.`,
       )
     }
-    const path = view.path
-    // The box the fit just framed, measured by the fit itself.
-    const box = view.fittedFrame ?? view.frameBounds(target)
-    if (!path || !box) return null
+    // Seeded on the ground, the plane the projection draws on before a tilt
+    // tips it back. The circles are drawn through the tilt like everything
+    // else on the ground, so seeds taken from the tilted picture were
+    // shortened twice, and the circles sat above the regions they stand for.
+    // The ground is also what keeps the seeds the same at every tilt, which is
+    // why a change of tilt alone never seeds them again.
+    const path = view.groundPath ?? view.path
+    // The box the fit just framed, measured by the fit itself, as drawn.
+    const frame = view.fittedFrame ?? view.frameBounds(target)
+    if (!path || !frame) return null
+    const box: [[number, number], [number, number]] = [
+      view.toGround(frame[0]),
+      view.toGround(frame[1]),
+    ]
 
     // One circle per key. A pack can carry one region as several features
     // (New South Wales and Jervis Bay; Australia and its reef islands), and
@@ -1102,8 +1119,12 @@ class ApexMaps extends BaseChart {
       // boundary, which on a 10m pack through albersUsa is most of the cost.
       // No finite seed (a territory `albersUsa` does not draw) leaves the
       // region out, and `meta.layout.unplaced` names it.
-      const anchor =
+      // The anchor is where the label is drawn, on the tilted map, and the
+      // tilt is linear in y, so taking it back to the ground gives the
+      // ground's own centroid.
+      const drawn =
         largest && view === this.viewport ? this.anchors.get(largest.index)?.world : undefined
+      const anchor = drawn ? view.toGround(drawn) : undefined
       const centroid =
         anchor ??
         (largest?.geometry && view !== this.viewport
@@ -1118,11 +1139,18 @@ class ApexMaps extends BaseChart {
     // The padding the fit kept around the box, which the geography view still
     // draws into: a region cut by the box's edge with its anchor in that band
     // keeps its circle.
+    // Measured on the screen, so a band above or below is longer on the ground.
     const padding = (this.config.geo.view?.padding ?? 16) as Padding
-    const margin: [number, number, number, number] =
+    const [top, right, bottom, left] =
       typeof padding === 'number'
         ? [padding, padding, padding, padding]
         : [padding.top ?? 0, padding.right ?? 0, padding.bottom ?? 0, padding.left ?? 0]
+    const margin: [number, number, number, number] = [
+      top / view.tiltCos,
+      right,
+      bottom / view.tiltCos,
+      left,
+    ]
     const plane = dorlingPlane(seeds, [box[0][0], box[0][1], box[1][0], box[1][1]], margin)
     // The coverage note names them with the rest of `unplaced`; this says why,
     // because a region missing from a map that plainly has room for it reads
@@ -5701,8 +5729,10 @@ class ApexMaps extends BaseChart {
    * Redraw the series from the options as they resolve now, tweening fills
    * rather than rebuilding the DOM. Shared by `updateSeries` and a scene's
    * series, which differ only in where the new series are written.
+   *
+   * @param cold Solve Dorling circles cold, for a scene (see `_applyDorling`).
    */
-  private _redrawSeries(note?: string): void {
+  private _redrawSeries(note?: string, cold = false): void {
     this.config = this._resolveConfig()
     this.warnings = note ? [note] : []
     // The option warnings still hold, and a scene that draws its own series
@@ -5715,8 +5745,8 @@ class ApexMaps extends BaseChart {
     // and they are swapped in before the series are built, because the series
     // join to the geometry that will be drawn. Here and not only in
     // `updateOptions`, because the framework wrappers send a change of data
-    // alone through this call.
-    const resized = this._syncDorling()
+    // alone through this call. A scene's series are solved cold instead.
+    const resized = this._syncDorling(cold)
     // New values never move the map, but switching height on or off, or asking
     // for taller columns, changes the tilt or the room the fit leaves for them.
     const refit = !!this.geo && !!this.renderer && this._tiltViewKey() !== this._builtTiltView
@@ -6362,12 +6392,19 @@ class ApexMaps extends BaseChart {
    *
    * @param flags.instant Swap a changed representation with no morph and land
    *   the camera at once, for a level change made as a cut.
+   * @param flags.cold Solve Dorling circles from their seeds, not warm from
+   *   the circles on screen, for a change a story scene makes (see
+   *   `_applyDorling`).
    * @returns Whether the change landed: false when the map was destroyed or a
    *   newer map change superseded it while its geometry loaded.
    */
   private async _applyConfigChange(
     previous: ResolvedOptions,
-    { redrawGeometry, instant }: { redrawGeometry?: boolean; instant?: boolean } = {},
+    {
+      redrawGeometry,
+      instant,
+      cold = false,
+    }: { redrawGeometry?: boolean; instant?: boolean; cold?: boolean } = {},
   ): Promise<boolean> {
     // See `_geometryChange` for why layouts are compared by kind, and when a
     // switch between the boundaries and their circles is made in place.
@@ -6476,18 +6513,19 @@ class ApexMaps extends BaseChart {
         // Only the tilt, or the room above it, changed: the circles keep their
         // seeds, and are solved again first if the same update resized any, so
         // the refit below frames the circles that will be drawn.
-        moved = !!this._syncDorling()
+        moved = !!this._syncDorling(cold)
       }
       this.labels?.destroy()
       this.annotations?.destroy()
       this._buildViewport()
       // The same step `render()` takes, so a toggle into a Dorling layout draws
       // what a first render with the same options would.
-      if (mapChanged || reseed || switchInPlace) this._applyDorling()
+      if (mapChanged || reseed || switchInPlace) this._applyDorling(cold)
     } else if (drawsDorling) {
       // New data, a new gap or new size options: solved again from the same
       // seeds, warm, when it changes any size. The shapes were captured above.
-      moved = !!this._syncDorling()
+      // A scene solves cold, so it lands where a map opened on it would.
+      moved = !!this._syncDorling(cold)
     }
 
     this._applyTheme()
@@ -6607,7 +6645,7 @@ class ApexMaps extends BaseChart {
     if (series) overlay.series = series
     else delete overlay.series
     this._sceneOverlay = overlay
-    if (redraw && this.geo && this.renderer) this._redrawSeries()
+    if (redraw && this.geo && this.renderer) this._redrawSeries(undefined, true)
     else this.config = this._resolveConfig()
   }
 
@@ -6706,7 +6744,9 @@ class ApexMaps extends BaseChart {
         () => false,
       )
     }
-    return this._applyConfigChange(previous, { instant: motion === 'cut' }).catch(
+    // Cold: a scene lands on the circles a map opened on it draws, not on a
+    // packing warmed from whichever scene came before.
+    return this._applyConfigChange(previous, { instant: motion === 'cut', cold: true }).catch(
       (error: unknown) => {
         // Only the change still current speaks for the overlay: a superseded
         // one failing says nothing about the layout now on its way.

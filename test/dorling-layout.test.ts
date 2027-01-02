@@ -505,6 +505,51 @@ describe('a Dorling layout on a live map', () => {
     })
   })
 
+  describe('on a tilted map', () => {
+    const EVEN = { type: 'dorling' as const, size: { field: () => 100 } }
+
+    /** The spread of the circle centres, down over across. */
+    const spread = (map: ApexMaps): number => {
+      const centres = [...paths(map).values()].map((d) => circle(d))
+      const xs = centres.map((c) => c.x)
+      const ys = centres.map((c) => c.y)
+      return (Math.max(...ys) - Math.min(...ys)) / (Math.max(...xs) - Math.min(...xs))
+    }
+
+    it.skipIf(!hasPacks)(
+      'seeds the circles on the ground, so the tilt shortens them once, as it does the map',
+      async () => {
+        // The circles are drawn through the tilt like everything on the ground.
+        // Seeded from the tilted picture as well, they were shortened twice:
+        // cos squared down the map instead of cos, off the pixels their regions
+        // cover.
+        const flat = await make({ geo: { map: 'us', layout: EVEN } })
+        const tilted = await make({ geo: { map: 'us', layout: EVEN, view: { tilt: 30 } } })
+        expect(tilted.viewport.tilt).toBe(30)
+        expect(spread(tilted) / spread(flat)).toBeCloseTo(Math.cos(Math.PI / 6), 2)
+      },
+    )
+
+    it.skipIf(!hasPacks)(
+      'draws the same circles whether the map opened tilted or was tilted afterwards',
+      async () => {
+        const opened = await make({ geo: { map: 'us', layout: EVEN, view: { tilt: 30 } } })
+        const later = await make({ geo: { map: 'us', layout: EVEN } })
+        await later.updateOptions({ geo: { view: { tilt: 30 } } })
+        expect(later.viewport.tilt).toBe(30)
+        const a = paths(opened)
+        const b = paths(later)
+        expect([...a.keys()].sort()).toEqual([...b.keys()].sort())
+        const off = [...a.keys()].filter((key) => {
+          const p = circle(a.get(key))
+          const q = circle(b.get(key))
+          return Math.hypot(p.x - q.x, p.y - q.y) > 0.5 || Math.abs(p.r - q.r) > 0.5
+        })
+        expect(off).toEqual([])
+      },
+    )
+  })
+
   describe('reading the sizes', () => {
     const votes = {
       geo: {

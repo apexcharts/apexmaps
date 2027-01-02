@@ -316,10 +316,12 @@ export class Viewport {
     if (c < 1) this._placeTilted(object, y0, y1, headroom)
 
     this.worldBounds = this.measure(object)
+    // Tipped back like the bounds beside it, as `frameBounds` does: the side is
+    // measured on the ground.
     this.fittedFrame =
       (typeof this.projection.fitExtent === 'function' &&
         this._crossesSeam(object) &&
-        this._seamSide(object)) ||
+        this._tiltBounds(this._seamSide(object))) ||
       this.worldBounds
   }
 

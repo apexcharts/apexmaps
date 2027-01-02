@@ -10,12 +10,15 @@
  * on every update, because the options merge copies an object layout.
  */
 import { describe, it, expect, beforeEach, afterEach } from 'vitest'
+import { existsSync, readFileSync } from 'node:fs'
+import { resolve } from 'node:path'
 
 import ApexMaps from '../src/ApexMaps'
+import { setGeoSource, DEFAULT_GEO_SOURCE, installCatalogue } from '../src/core/GeoCatalogue'
 import { layoutKind } from '../src/core/Layout'
 import { ringsOf } from '../src/renderers/LayoutMorph'
 import type { PremiumFeature } from '../src/core/premium'
-import type { ApexMapsOptions, StoryOptions, StoryScene } from '../src/types'
+import type { ApexMapsOptions, GeoInput, StoryOptions, StoryScene } from '../src/types'
 import {
   CLEAN,
   freshIds,
@@ -268,6 +271,133 @@ describe('a story scene with a Dorling layout', () => {
       expect(saved.geo?.map, id).toBe(ids.states)
       expect(JSON.stringify(saved), id).toBe(spec)
     }
+  })
+})
+
+/**
+ * Path independence for the circles themselves, on a real pack.
+ *
+ * Under `updateOptions` and `updateSeries` a Dorling layout is solved warm
+ * from the circles on screen, so each stays near where the reader last saw it.
+ * A scene cannot work that way: it has to land on what a map opened on it
+ * draws, however the reader got there, and a warm solve lands on a packing
+ * that depends on the scene before. The two fixture boxes above never touch,
+ * so they pack the same either way; the 51 states do not.
+ */
+describe('the circles a Dorling scene lands on', () => {
+  const GEO_DIR = resolve(process.cwd(), 'geo')
+  const hasPacks = existsSync(resolve(GEO_DIR, 'us-states-10m.json'))
+  const readPack = (file: string) =>
+    JSON.parse(readFileSync(resolve(GEO_DIR, file), 'utf8')) as GeoInput
+
+  /** Every state's abbreviation, with a size that varies from one to the next. */
+  const rows = (salt: number) => {
+    if (!hasPacks) return []
+    const topo = readPack('us-states-10m.json') as unknown as {
+      objects: { states: { geometries: { properties: { abbr: string } }[] } }
+    }
+    return topo.objects.states.geometries.map(({ properties: { abbr } }, i) => ({
+      key: abbr,
+      value: 5 + ((i * 37 + salt * 11) % 97) * 3,
+    }))
+  }
+
+  const sceneList = (): StoryScene[] => [
+    { id: 'geo' },
+    { id: 'circles', layout: 'dorling' },
+    { id: 'gap', layout: { type: 'dorling', gap: 3 } },
+    {
+      id: 'other-data',
+      layout: 'dorling',
+      series: [{ type: 'choropleth', joinBy: { data: 'key' }, data: rows(2) }] as never,
+    },
+  ]
+
+  const open = async (story: Partial<StoryOptions> = {}) => {
+    const map = mount({
+      chart: { width: 800, height: 500 },
+      geo: { map: 'us' },
+      debug: { enabled: false },
+      series: [{ type: 'choropleth', joinBy: { data: 'key' }, data: rows(1) }] as never,
+      story: { scenes: sceneList(), ...story },
+    } as ApexMapsOptions)
+    await until(map.render())
+    await idle()
+    return map
+  }
+
+  /** Each circle's centre, by key. */
+  const centres = (map: ApexMaps) => {
+    const out: Record<string, [number, number]> = {}
+    for (const path of featurePaths(map)) {
+      const ring = ringsOf(path.getAttribute('d') ?? '')![0]
+      const xs = ring.map((p) => p[0])
+      const ys = ring.map((p) => p[1])
+      out[path.getAttribute('data-key') ?? ''] = [
+        (Math.min(...xs) + Math.max(...xs)) / 2,
+        (Math.min(...ys) + Math.max(...ys)) / 2,
+      ]
+    }
+    return out
+  }
+
+  /** The circles further than half a pixel from where the oracle drew them. */
+  const drift = (map: ApexMaps, oracleMap: ApexMaps) => {
+    const mine = centres(map)
+    const theirs = centres(oracleMap)
+    expect(Object.keys(mine).sort()).toEqual(Object.keys(theirs).sort())
+    return Object.keys(mine).filter(
+      (key) => Math.hypot(mine[key][0] - theirs[key][0], mine[key][1] - theirs[key][1]) > 0.5,
+    )
+  }
+
+  beforeEach(() => {
+    installCatalogue()
+    setGeoSource((file) => Promise.resolve(readPack(file)))
+  })
+
+  afterEach(() => {
+    setGeoSource(DEFAULT_GEO_SOURCE)
+  })
+
+  it.skipIf(!hasPacks)(
+    'lands on the packing a map opened on the scene draws, from a Dorling scene before it',
+    async () => {
+      for (const [from, to] of [
+        ['circles', 'gap'],
+        ['gap', 'circles'],
+        ['circles', 'other-data'],
+        ['other-data', 'circles'],
+      ]) {
+        const map = await open()
+        expect(await until(map.story!.goTo(from)), from).toBe(true)
+        await idle()
+        expect(drawsCircles(map), from).toBe(true)
+        expect(await until(map.story!.goTo(to)), to).toBe(true)
+        await idle()
+        expect(drawsCircles(map), to).toBe(true)
+        const oracleMap = await open({ initial: to })
+        expect(drawsCircles(oracleMap), `${to} opened`).toBe(true)
+        expect(drift(map, oracleMap), `${from} to ${to}`).toEqual([])
+      }
+    },
+  )
+
+  it.skipIf(!hasPacks)('still solves warm for a page update outside the story', async () => {
+    const map = await open()
+    expect(await until(map.story!.goTo('circles'))).toBe(true)
+    await idle()
+    const before = centres(map)
+    // New numbers through the page's own call: each circle stays near where
+    // it was, which a cold solve does not promise.
+    const nudged = rows(1).map((row, i) => ({ ...row, value: row.value * (i % 5 === 0 ? 1.1 : 1) }))
+    map.updateSeries([{ type: 'choropleth', joinBy: { data: 'key' }, data: nudged }] as never)
+    await idle()
+    const after = centres(map)
+    const moved = Object.keys(after).map((key) =>
+      Math.hypot(after[key][0] - before[key][0], after[key][1] - before[key][1]),
+    )
+    expect(Math.max(...moved)).toBeLessThan(20)
   })
 })
 
