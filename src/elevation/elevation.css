@@ -1,1 +1,80 @@
-/* apexmaps/elevation styles: injected next to the core sheet by each map that uses the elevation module. */
+/* apexmaps/elevation styles: injected next to the core sheet by each map that
+   uses the elevation module, and appended to dist/apexmaps.css after the core
+   and story rules. */
+
+/* --- columns -------------------------------------------------------------- */
+
+/* A pixel map's column faces tween their fill with the region they stand for, so
+   a data update recolours a column at the same pace as the dots under it. */
+.apexmaps-column {
+  transition:
+    fill var(--apexmaps-anim, 220ms) ease-out,
+    opacity 150ms ease-out;
+}
+
+/* The raised copy of a hovered or focused region's columns. The pointer passes
+   through it to the columns underneath, which are what answer hover: were the
+   copy a target, raising a block over its neighbour's would hand the hover to
+   the block and take it from the neighbour the pointer is actually over. */
+.apexmaps-column-lift {
+  pointer-events: none;
+}
+
+/* A short rise from where the columns stand, at hover pace rather than the
+   data-update pace, since it has to feel attached to the pointer. The start is
+   the lift itself, in world units, set on the group. */
+.apexmaps-column-lift.is-rising {
+  animation: apexmaps-lift 150ms ease-out;
+}
+
+@keyframes apexmaps-lift {
+  from {
+    transform: translateY(var(--apexmaps-lift, 0px));
+  }
+}
+
+/* --- spikes --------------------------------------------------------------- */
+
+/* A spike's halves recolour with the data, at the data-update pace, and its
+   group steps back with a selection at hover pace. No transition on the
+   outline: on a turning globe it is rewritten every frame. */
+.apexmaps-spike path {
+  transition: fill var(--apexmaps-anim, 220ms) ease-out;
+}
+
+.apexmaps-spike {
+  transition: opacity 150ms ease-out;
+}
+
+/* A batched spike series is a few paths for thousands of spikes. They let the
+   pointer through to the regions underneath, and the map finds the spike
+   nearest the pointer instead, since a path cannot say which spike was hit. */
+.apexmaps-spike-batch {
+  pointer-events: none;
+}
+
+/* --- hover and selection -------------------------------------------------- */
+
+/* Hover feedback has to feel attached to the pointer, as it does for regions
+   and bubbles in the core sheet: the data-update pace would read as lag. */
+.apexmaps-column.is-hovered,
+.apexmaps-spike.is-hovered path {
+  transition-duration: 90ms;
+}
+
+/* Everything not selected steps back, as regions and bubbles do. */
+.apexmaps-column.is-muted,
+.apexmaps-spike.is-muted {
+  opacity: var(--apexmaps-muted-opacity, 0.25);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .apexmaps-column,
+  .apexmaps-spike path {
+    transition: none;
+  }
+
+  .apexmaps-column-lift.is-rising {
+    animation: none;
+  }
+}

@@ -118,7 +118,19 @@
               answers the pointer as its country, so a tall column in front names itself rather
               than the country hidden behind it.
             </p>
+            <p class="note">
+              Columns and spikes live in the opt-in elevation module, so a page without them does
+              not pay for them: register it once with <code>ApexMaps.use(elevation)</code>, or load
+              <code>apexmaps.elevation.min.js</code> with a script tag. Without it the dots are
+              drawn flat and the development diagnostics say what to load.
+            </p>
             <pre>
+import ApexMaps from 'apexmaps'
+import { elevation } from 'apexmaps/elevation'
+ApexMaps.use(elevation)   // once, at start-up
+
+// Script tags: &lt;script src="apexmaps.elevation.min.js"&gt; before or after apexmaps.min.js
+
 series: [{
   type: 'pixel',
   joinBy: 'name',
@@ -220,11 +232,15 @@ states: { hover: { lift: 6 } } // how far a hovered column rises</pre
               Spikes are placed as bubbles are, by <code>lon</code>/<code>lat</code> or by a join to
               a region, and their length is linear, because a spike is read by how tall it is.
               They are painted back to front and keep their size on screen as the reader zooms.
-              Standing up, spikes are free on any map, a globe included. <code>direction:
-              'radial'</code> stands them off a globe and is part of the licensed third dimension,
-              as is a pixel series with height on a globe, which stands every dot up as a spike.
+              Spikes come with the same elevation module as the columns. Standing up, they are
+              free on any map, a globe included. <code>direction: 'radial'</code> stands them off
+              a globe and is part of the licensed third dimension, as is a pixel series with height
+              on a globe, which stands every dot up as a spike.
             </p>
             <pre>
+import { elevation } from 'apexmaps/elevation'
+ApexMaps.use(elevation)
+
 series: [{
   type: 'spike',
   name: 'Urban population (M)',
@@ -254,6 +270,10 @@ geo: { projection: 'orthographic' }</pre
     </main>
 
     <script src="../dist/apexmaps.min.js"></script>
+    <!-- Columns and spikes are the opt-in elevation module. Its script build
+         registers itself whichever order it loads in; after the core here, and
+         story.html loads its module before the core, so both orders run. -->
+    <script src="../dist/apexmaps.elevation.min.js"></script>
     <script src="_shared.js"></script>
     <script>
       const RAMP = ['#d6e4f0', '#9ec3de', '#5f9bc8', '#2f6ea8', '#1b4479']

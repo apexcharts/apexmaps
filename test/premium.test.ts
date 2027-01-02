@@ -118,8 +118,12 @@ const ACTIVATES: Partial<Record<PremiumFeature, Record<string, unknown>>> = {
       },
     ],
   },
-  // A tilt on a plain choropleth: the third dimension is the view, not the series.
-  elevation: { geo: { map: BOX, view: { tilt: 20 } } },
+  // Marks standing off the map: radial spikes on a globe. A tilted view with
+  // nothing standing on it is free (the tilt is core; the marks are the module's).
+  elevation: {
+    geo: { map: BOX, projection: 'orthographic' },
+    series: [{ type: 'spike', direction: 'radial', data: [{ lon: 5, lat: 5, value: 3 }] }],
+  },
   linkGroup: { link: { group: 'group-1' } },
   patternFill: {
     series: [
@@ -156,7 +160,7 @@ const TURNS_OFF: Partial<Record<PremiumFeature, Record<string, unknown>>> = {
   clustering: { series: BASE.series },
   customProjection: { geo: { projection: 'mercator' } },
   drilldown: { series: BASE.series },
-  elevation: { geo: { view: { tilt: 0 } } },
+  elevation: { series: BASE.series },
   gridLayout: { geo: { map: BOX } },
   hexbin: { series: BASE.series },
   imageFill: { series: BASE.series },
@@ -400,6 +404,15 @@ describe('premium gating', () => {
       const map = new ApexMaps(el, { ...BASE, series: [{ ...PIXEL, height: true }] } as never)
       await map.render()
       expect(map.viewport.tilt).toBe(35)
+      map.destroy()
+    })
+
+    it('leaves an explicit tilt alone free: the view is core, the marks are the module', async () => {
+      const map = new ApexMaps(el, { ...BASE, geo: { map: BOX, view: { tilt: 20 } } } as never)
+      await map.render()
+      expect(map.viewport.tilt).toBe(20)
+      expect([...(map as unknown as { _premiumUsed: Set<string> })._premiumUsed]).toEqual([])
+      expect(el.querySelector(WATERMARK)).toBeNull()
       map.destroy()
     })
 

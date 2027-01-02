@@ -16,12 +16,10 @@
  * ends (the last frame, `settle`, or `destroy`) the final heights are painted
  * exactly once more with `done` set, so nothing is ever left standing halfway.
  *
- * @module renderers/ColumnMotion
+ * @module elevation/ColumnMotion
  */
 
-import { resolveEase } from '../utils/easing'
-
-/** One run's heights, interpolated: see `series/Pixel`'s `ColumnHeights`. */
+/** One run's heights, interpolated: see `PixelColumns`' `ColumnHeights`. */
 export type Heights = Map<string, Float64Array>
 
 /** One run to move. */
@@ -56,8 +54,9 @@ export class ColumnMotion {
    * the final heights for one frame before the motion starts from elsewhere.
    *
    * @param duration How long each run takes, in ms, once its delay has passed.
-   * @param ease An easing name from `utils/easing`. Default `'cubicOut'`, the
-   *   shape of something settling, which a column rising is.
+   * @param ease The easing, a function from 0 to 1 onto 0 to 1 (the map hands
+   *   over one of the core's, `cubicOut` for a grow and `cubicInOut` for a
+   *   tween). Default linear.
    * @param paint Called with the heights of every run at each frame, and once
    *   more with `done` when the motion ends for any reason.
    */
@@ -69,7 +68,7 @@ export class ColumnMotion {
   }: {
     tweens: ColumnTween[]
     duration: number
-    ease?: string
+    ease?: (t: number) => number
     paint: (heights: Heights, done: boolean) => void
   }): ColumnMotion | null {
     if (!tweens.length || !(duration > 0) || typeof requestAnimationFrame !== 'function') {
@@ -81,7 +80,7 @@ export class ColumnMotion {
       from: t.from && t.from.length === t.to.length ? t.from : null,
     }))
     motion.duration = duration
-    motion.ease = resolveEase(ease, 'cubicOut')
+    if (ease) motion.ease = ease
     motion.paint = paint
     let latest = 0
     for (const tween of motion.tweens) {

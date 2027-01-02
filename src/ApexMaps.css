@@ -200,35 +200,6 @@
   transition: fill var(--apexmaps-anim, 220ms) ease-out;
 }
 
-/* A pixel map's column faces tween their fill with the region they stand for, so
-   a data update recolours a column at the same pace as the dots under it. */
-.apexmaps-column {
-  transition:
-    fill var(--apexmaps-anim, 220ms) ease-out,
-    opacity 150ms ease-out;
-}
-
-/* The raised copy of a hovered or focused region's columns. The pointer passes
-   through it to the columns underneath, which are what answer hover: were the
-   copy a target, raising a block over its neighbour's would hand the hover to
-   the block and take it from the neighbour the pointer is actually over. */
-.apexmaps-column-lift {
-  pointer-events: none;
-}
-
-/* A short rise from where the columns stand, at hover pace rather than the
-   data-update pace, since it has to feel attached to the pointer. The start is
-   the lift itself, in world units, set on the group. */
-.apexmaps-column-lift.is-rising {
-  animation: apexmaps-lift 150ms ease-out;
-}
-
-@keyframes apexmaps-lift {
-  from {
-    transform: translateY(var(--apexmaps-lift, 0px));
-  }
-}
-
 /* While regions are in flight between two representations of the same set
    (`renderers/LayoutMorph`), the position-anchored overlay is taken out. Its
    labels and annotations are placed against the geometry that has already
@@ -255,24 +226,6 @@
 
 .apexmaps-mark-shape {
   transition: fill var(--apexmaps-anim, 220ms) ease-out;
-}
-
-/* A spike's halves recolour with the data, at the data-update pace, and its
-   group steps back with a selection at hover pace. No transition on the
-   outline: on a turning globe it is rewritten every frame. */
-.apexmaps-spike path {
-  transition: fill var(--apexmaps-anim, 220ms) ease-out;
-}
-
-.apexmaps-spike {
-  transition: opacity 150ms ease-out;
-}
-
-/* A batched spike series is a few paths for thousands of spikes. They let the
-   pointer through to the regions underneath, and the map finds the spike
-   nearest the pointer instead, since a path cannot say which spike was hit. */
-.apexmaps-spike-batch {
-  pointer-events: none;
 }
 
 .apexmaps-arc,
@@ -311,11 +264,9 @@
 /* Hover feedback has to feel attached to the pointer: the data-update pace
    would read as lag here. */
 .apexmaps-feature.is-hovered,
-.apexmaps-column.is-hovered,
 .apexmaps-bin.is-hovered,
 .apexmaps-bubble.is-hovered,
-.apexmaps-mark.is-hovered .apexmaps-mark-shape,
-.apexmaps-spike.is-hovered path {
+.apexmaps-mark.is-hovered .apexmaps-mark-shape {
   transition-duration: 90ms;
 }
 
@@ -349,11 +300,9 @@
    it wins over the series' own opacity attribute and uncovers it again when the
    class goes, with no per-mark bookkeeping. */
 .apexmaps-feature.is-muted,
-.apexmaps-column.is-muted,
 .apexmaps-bin.is-muted,
 .apexmaps-bubble.is-muted,
-.apexmaps-mark.is-muted,
-.apexmaps-spike.is-muted {
+.apexmaps-mark.is-muted {
   opacity: var(--apexmaps-muted-opacity, 0.25);
 }
 
@@ -380,18 +329,15 @@
 @media (prefers-reduced-motion: reduce) {
   .apexmaps-feature,
   .apexmaps-feature.is-hovered,
-  .apexmaps-column,
   .apexmaps-bubble,
   .apexmaps-mark-shape,
-  .apexmaps-spike path,
   .apexmaps-arc,
   .apexmaps-line {
     transition: none;
   }
 
   .apexmaps--enter .apexmaps-layer-marks,
-  .apexmaps--enter .apexmaps-layer-symbols,
-  .apexmaps-column-lift.is-rising {
+  .apexmaps--enter .apexmaps-layer-symbols {
     animation: none;
   }
 

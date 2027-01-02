@@ -23,6 +23,8 @@ const pwDir =
   process.env.PLAYWRIGHT_DIR || path.resolve(here, '../../apexcharts-js/node_modules/playwright')
 const { chromium } = createRequire(import.meta.url)(pwDir)
 const BUNDLE = path.resolve(here, '../dist/apexmaps.min.js')
+// The elevation module, for a columns map beside the audited one.
+const ELEVATION = path.resolve(here, '../dist/apexmaps.elevation.min.js')
 
 // light: theme vars on a wrapper div. shadow: vars on the host. nested: two
 // open roots, vars on the OUTER host only.
@@ -110,6 +112,7 @@ async function setup(browser, mode) {
   page.on('pageerror', (e) => errors.push(String(e)))
   await page.setContent(PAGE)
   await page.addScriptTag({ path: BUNDLE })
+  await page.addScriptTag({ path: ELEVATION })
   await page.evaluate(
     async ({ mode, theme, options }) => {
       const box = window.mountIn(mode, theme)
@@ -322,6 +325,46 @@ const CHECKS = {
     const k1 = await page.evaluate(() => window.map.zoom)
     return { ok: k1 > k0, ev: `zoom ${k0} -> ${k1}` }
   },
+  // The elevation module's sheet lands in the root a columns map renders in,
+  // and styles its faces there (the fill transition is the module sheet's alone).
+  async elevationSheet(page) {
+    const r = await page.evaluate(async () => {
+      const root = window.box.getRootNode()
+      const box = document.createElement('div')
+      box.style.cssText = 'width:400px;height:240px'
+      window.box.parentNode.appendChild(box)
+      const map = new window.ApexMaps(box, {
+        chart: { animations: { enabled: false }, height: 240 },
+        legend: { show: false },
+        geo: { map: window.map.userOptions.geo.map },
+        series: [
+          {
+            type: 'pixel',
+            spacing: 2,
+            height: true,
+            joinBy: ['name', 'key'],
+            data: [{ key: 'A', value: 1 }, { key: 'B', value: 2 }],
+          },
+        ],
+      })
+      await map.render()
+      const face = box.querySelector('path.apexmaps-column')
+      const out = {
+        inRoot: !!root.getElementById('apexmaps-styles-elevation'),
+        inHead: root !== document && !!document.getElementById('apexmaps-styles-elevation'),
+        tilt: map.viewport.tilt,
+        transition: face ? getComputedStyle(face).transitionProperty : null,
+      }
+      map.destroy()
+      box.remove()
+      return out
+    })
+    const ok = r.inRoot && !r.inHead && r.tilt === 35 && /fill/.test(r.transition ?? '')
+    return {
+      ok,
+      ev: `inRoot=${r.inRoot} inHead=${r.inHead} tilt=${r.tilt} transition=${r.transition}`,
+    }
+  },
   async destroy(page, errors) {
     const c = await centreOf(page, '.apexmaps-svg')
     // Start a drag, destroy mid-drag, keep moving: window listeners must be gone.
@@ -333,7 +376,12 @@ const CHECKS = {
     await page.mouse.up()
     const left = await page.evaluate(() => window.box.childElementCount)
     // The last map in its root takes the stylesheet with it.
-    const sheet = await page.evaluate(() => !!window.box.getRootNode().getElementById('apexmaps-styles'))
+    const sheet = await page.evaluate(() => {
+      const root = window.box.getRootNode()
+      return !!(
+        root.getElementById('apexmaps-styles') || root.getElementById('apexmaps-styles-elevation')
+      )
+    })
     return {
       ok: left === 0 && !sheet && errors.length === 0,
       ev: `children=${left} sheet=${sheet} errors=${errors.length}`,

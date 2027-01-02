@@ -34,7 +34,7 @@ classification, legend, label or tooltip configuration: the defaults are meant t
 
 | Area | Detail |
 |---|---|
-| Series | `choropleth`, `pixel` (a choropleth drawn as a lattice of dots, squares, hexagons or diamonds, fixed to the ground or to the screen)&nbsp;†, `bubble` (proportional symbols), `spike` (a value as a spike's length, standing up the screen or radially off a globe&nbsp;†), `marker` (seven shapes, categorical colour, clustering&nbsp;†), `hexbin` (point density on a hexagonal lattice, count/sum/mean/min/max, refining with the zoom)&nbsp;†, `arc` (great-circle connections, travelling `flow` beads)&nbsp;†, `line` (routes through given vertices)&nbsp;†, plus an automatic basemap whenever no feature series is present |
+| Series | `choropleth`, `pixel` (a choropleth drawn as a lattice of dots, squares, hexagons or diamonds, fixed to the ground or to the screen)&nbsp;†, `bubble` (proportional symbols), `spike` (a value as a spike's length, standing up the screen or radially off a globe&nbsp;†; with pixel `height` columns, the opt-in [`apexmaps/elevation`](#opt-in-modules) module), `marker` (seven shapes, categorical colour, clustering&nbsp;†), `hexbin` (point density on a hexagonal lattice, count/sum/mean/min/max, refining with the zoom)&nbsp;†, `arc` (great-circle connections, travelling `flow` beads)&nbsp;†, `line` (routes through given vertices)&nbsp;†, plus an automatic basemap whenever no feature series is present |
 | Projections | 13 core projections with aliases (`equalEarth` default, `webMercator`, `epsg:3857`, `albersUsa`, `orthographic`, conics, azimuthals), spec objects with `rotate` / `parallels` / `clipAngle`, and `ApexMaps.registerProjection()`&nbsp;† for the rest of `d3-geo-projection` |
 | Geometry | 26 built-in packs: world countries and land, US states and counties, EU NUTS 0-3, and admin-1 for 15 more countries. Lazy, one request per pack, provenance and attribution attached |
 | Layouts | `layout: 'hex'` redraws a region set as a hex tile map (honeycomb, tilegram): one equal cell per region, keyed the way the boundary pack is keyed, so the same data and the same `joinBy` serve both. Toggling it **morphs**, region by region, so the reader can see which cell is which place. Seven ship (US states, Australia, Canada, Germany, Brazil, Japan, Europe), each scored against its boundary pack by `npm run check:layout`; `ApexMaps.registerLayout()` takes your own&nbsp;†. `layout: 'dorling'` draws any region set as a Dorling cartogram: one circle per region, its area proportional to a value, packed without overlap as near the region as it fits, computed from whatever boundaries are loaded, so it needs no table and works on every pack, registered or inline geometry. New data solves again from where the circles are and morphs there, and each drilldown level is a cartogram of its own&nbsp;† |
@@ -60,33 +60,38 @@ longer notes on why the feature behaves the way it does rather than the obvious 
 
 ## Opt-in modules
 
-Story scenes ship as a separate entry point, so a page that draws no story does not download them.
-Register the module once, at start-up, before the maps that use it:
+Story scenes and the third dimension (pixel columns and spikes) ship as separate entry points, so a
+page that draws neither does not download them. Register each module once, at start-up, before the
+maps that use it:
 
 | Module | Adds | ESM and CJS | Script tag |
 |---|---|---|---|
 | `apexmaps/story` | Story scenes (`story`) and `map.story` | `import { story } from 'apexmaps/story'` | `dist/apexmaps.story.min.js` |
+| `apexmaps/elevation` | Pixel columns (`height` on a pixel series), the automatic tilt they ask for, and spike series (`type: 'spike'`) | `import { elevation } from 'apexmaps/elevation'` | `dist/apexmaps.elevation.min.js` |
 
 ```js
 import ApexMaps from 'apexmaps'
 import { story } from 'apexmaps/story' // or: const { story } = require('apexmaps/story')
+import { elevation } from 'apexmaps/elevation'
 
-ApexMaps.use(story)
+ApexMaps.use(story, elevation) // or one at a time
 ```
 
 ```html
 <!-- Either order: the script build registers itself whenever it runs. -->
 <script src="apexmaps.min.js"></script>
 <script src="apexmaps.story.min.js"></script>
+<script src="apexmaps.elevation.min.js"></script>
 ```
 
 - **When it takes effect.** Maps created after registration use the module. A map rendered before
   it loaded (an async script, a lazy `import()`) picks it up on its next `updateOptions()`, and
   `updateOptions({})` is enough. `ApexMaps.use()` itself never touches a live map.
 - **Without it the map still draws**, without that feature: a `story` with scenes draws the page's
-  own options, with no scenes and no controls, and `map.story` is `null`. The dev diagnostics give
-  the exact import line and script file. No error, and no watermark for a feature that was not
-  drawn.
+  own options, with no scenes and no controls, and `map.story` is `null`; a pixel series with
+  `height` draws flat dots and `geo.view.tilt: 'auto'` stays 0 (a numeric tilt still tilts, since
+  the tilt itself is core); a spike series is skipped. The dev diagnostics give the exact import
+  line and script file. No error, and no watermark for a feature that was not drawn.
 - **One release.** A module carries no copy of the core: it reaches the map through a narrow
   interface the core hands it. Load it from the same ApexMaps release as the core; a copy built for
   an incompatible core is not used, and the dev diagnostics say so.
@@ -99,7 +104,8 @@ ApexMaps.use(story)
 - **SSR-safe.** Importing a module, or loading its script build, writes one `globalThis` slot and
   touches no DOM.
 - **Frameworks.** The wrappers render the same `ApexMaps` class, so register the module in your app
-  code (`ApexMaps.use(story)` with `ApexMaps` from `apexmaps`) before the component mounts.
+  code (`ApexMaps.use(story, elevation)` with `ApexMaps` from `apexmaps`) before the component
+  mounts.
 
 ## Frameworks
 
@@ -336,9 +342,13 @@ legend, tooltip, selection, keyboard focus and drilldown all work as they do on 
 
 ### Height
 
-`height` stands each dot up as a column, under one fixed oblique view:
+`height` stands each dot up as a column, under one fixed oblique view. Columns are the opt-in
+[`apexmaps/elevation`](#opt-in-modules) module; without it the dots are drawn flat:
 
 ```js
+import { elevation } from 'apexmaps/elevation'
+ApexMaps.use(elevation) // once, or load apexmaps.elevation.min.js
+
 series: [{ type: 'pixel', joinBy: 'name', data, shape: 'hexagon', height: true }]
 ```
 
@@ -349,7 +359,8 @@ eight rows of dots unless `range` says otherwise, at least 24px and at most 15% 
 shorter side, and the map is fitted so it stays inside the plot.
 
 - **`geo.view.tilt`** is how far the map is tipped back, 0 to 60 degrees. `'auto'` (the default)
-  is 35 when a pixel series has height and 0 otherwise. North stays up, there is no perspective,
+  is 35 when a pixel series has height (and the elevation module is there to stand it up) and 0
+  otherwise. North stays up, there is no perspective,
   and the reader cannot drag it to another angle. A globe and a tile underlay draw untilted.
 - **`per: 'dot'`** shares a region's value between its dots, so a block's volume is the value:
   the honest choice for totals. With the default `per: 'region'`, a large region's block grows
@@ -370,7 +381,8 @@ levels, since columns ride the zoom like the ground.
 Columns grow out of the ground in a ripple when `chart.animations.entrance` is on, and tween to
 new heights on `updateSeries` or a legend toggle. Past 4,000 faces, or under
 `prefers-reduced-motion`, they change height without moving, and an export always writes the
-settled heights. Both the tilt and the columns are licensed, as `elevation` (see Licensing).
+settled heights. The columns are licensed, as `elevation` (see Licensing); a tilted view with
+nothing standing on it is free.
 [columns.html](examples/columns.html) puts tilt, shape and `per` on controls.
 
 On an orthographic globe there is no tilt, since the globe is already seen from the side, so a
@@ -381,9 +393,14 @@ the radius unless `range` says otherwise.
 
 ## Spikes
 
-`type: 'spike'` is a point series whose value is a spike's length:
+`type: 'spike'` is a point series whose value is a spike's length. Spikes come with the
+[`apexmaps/elevation`](#opt-in-modules) module, as columns do; without it a spike series is
+skipped, with a note in the dev diagnostics:
 
 ```js
+import { elevation } from 'apexmaps/elevation'
+ApexMaps.use(elevation)
+
 series: [{ type: 'spike', name: 'Population (M)', data: cities }] // { name, lon, lat, value }
 ```
 
@@ -405,8 +422,8 @@ debug mode says when many spikes face the reader. The key under a radial globe m
 at the limb, the one place it shows its whole length. On any other projection `'radial'` falls
 back to `'up'`, with a warning.
 
-Spikes standing up are free on any map, a globe included. Radial spikes are licensed, as
-`elevation`. [columns.html](examples/columns.html) shows both on a turning globe.
+Spikes standing up are free on any map, a globe included (the module costs nothing to register).
+Radial spikes are licensed, as `elevation`. [columns.html](examples/columns.html) shows both on a turning globe.
 
 ## Performance
 
@@ -578,7 +595,7 @@ shows both kinds.
 
 ```js
 ApexMaps.setLicense(key)                        // shared across the ApexCharts family
-ApexMaps.use(story)                             // an opt-in module, see Opt-in modules
+ApexMaps.use(story, elevation)                  // opt-in modules, see Opt-in modules
 ApexMaps.registerMap(id, geometry, meta)        // meta carries source, licence, vintage
 ApexMaps.registerLayout(id, { keyField, cells }) // one equal cell per region
 ApexMaps.registerProjection(name, factory)
@@ -820,7 +837,7 @@ survives the next one.
 | Flat fills, in every scale and palette | Pattern fills (`fill: { pattern }`) and image fills (`fill: { image }`) |
 | PNG and SVG export | Presentation mode, map-to-chart morphing, time playback, the WebGL tier *(not built yet)* |
 | The accessibility layer | Raster tile underlay (`geo.tiles`) |
-| Flat maps seen from straight above, and the orthographic globe | A third dimension: a tilted view (`geo.view.tilt`), pixel columns (`type: 'pixel'` with `height`, on a flat map or a globe) and radial spikes on a globe (`direction: 'radial'`) |
+| Flat maps seen from straight above or tilted (`geo.view.tilt` alone), and the orthographic globe | A third dimension, counted when the elevation module is registered and draws it: columns under a tilt (`type: 'pixel'` with `height`), and marks standing off a globe (pixel `height`, or spikes with `direction: 'radial'`) |
 
 Without a valid key the licensed features **still work, in full, with a watermark on the map**. That
 is deliberate: evaluate the thing before paying for it, in your own app, with your own data. A valid

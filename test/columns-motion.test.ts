@@ -13,13 +13,15 @@ import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest'
 import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
 import ApexMaps from '../src/ApexMaps'
-import { ColumnMotion } from '../src/renderers/ColumnMotion'
+import { ColumnMotion } from '../src/elevation/ColumnMotion'
+import { resolveEase } from '../src/utils/easing'
 import { PixelSeries } from '../src/series/Pixel'
+import { PixelColumns } from '../src/elevation/PixelColumns'
 
 const WORLD = JSON.parse(
   readFileSync(resolve(process.cwd(), 'geo/world-countries-110m.json'), 'utf8'),
 )
-const CSS = readFileSync(resolve(process.cwd(), 'src/ApexMaps.css'), 'utf8')
+const CSS = readFileSync(resolve(process.cwd(), 'src/elevation/elevation.css'), 'utf8')
 
 // --- the driver -------------------------------------------------------------------
 
@@ -52,7 +54,7 @@ describe('ColumnMotion', () => {
         { key: 'b', from: Float64Array.from([4]), to: Float64Array.from([20]), delay: 200 },
       ],
       duration: 100,
-      ease: 'linear',
+      ease: resolveEase('linear'),
       paint: (h, done) => frames.push({ a: h.get('a')![0], b: h.get('b')![0], done }),
     })
     vi.advanceTimersByTime(80)
@@ -232,7 +234,7 @@ describe('the grow', () => {
     await draw()
     const final = settledD('CAN')
     map!.destroy()
-    vi.spyOn(PixelSeries.prototype, 'columnFaceCount').mockReturnValue(4200)
+    vi.spyOn(PixelColumns.prototype, 'columnFaceCount').mockReturnValue(4200)
     await draw({}, ENTRANCE)
     expect(settledD('CAN')).toBe(final)
     // And the map fades in instead, as one with too many marks for geometry.
@@ -327,7 +329,7 @@ describe('the tween', () => {
   it('jumps past the face budget', async () => {
     await draw()
     const before = topOf('BRA')
-    vi.spyOn(PixelSeries.prototype, 'columnFaceCount').mockReturnValue(4200)
+    vi.spyOn(PixelColumns.prototype, 'columnFaceCount').mockReturnValue(4200)
     update(3)
     expect(topOf('BRA')).toBeLessThan(before - 1)
   })
@@ -449,7 +451,9 @@ describe('legend muting and selection', () => {
     map!.legend!.onToggle(canada, true, 0)
     vi.advanceTimersByTime(2000)
     expect(facesOf('CAN')).toHaveLength(0)
-    expect(series().drawnHeightFor(map!.geo!.features.find((f) => f.key === 'CAN')!)).toBe(0)
+    expect(
+      series().elevation!.drawnHeightFor(map!.geo!.features.find((f) => f.key === 'CAN')!),
+    ).toBe(0)
     map!.legend!.onToggle(canada, false, 0)
     // Rising, not yet risen.
     vi.advanceTimersByTime(100)
@@ -513,8 +517,8 @@ describe('the height key', () => {
 
   it('draws each reference column as tall as that value stands on the map', async () => {
     await draw({ height: { field: 'people', range: [0, 40] } })
-    const entries = series().heightKey(1)
-    const max = series().heightScale()!.domain[1]
+    const entries = series().elevation!.heightKey(1)
+    const max = series().elevation!.heightScale()!.domain[1]
     for (const entry of entries) expect(entry.height).toBeCloseTo((entry.value / max) * 40, 6)
   })
 
@@ -528,8 +532,8 @@ describe('the height key', () => {
 
   it('keeps to the room the key has when the reader zooms in, with rounder values', async () => {
     await draw({ height: { field: 'people' } })
-    const at1 = series().heightKey(1)
-    const at8 = series().heightKey(8)
+    const at1 = series().elevation!.heightKey(1)
+    const at8 = series().elevation!.heightKey(8)
     expect(Math.max(...at8.map((e) => e.height))).toBeLessThanOrEqual(64)
     expect(at8.at(-1)!.value).toBeLessThan(at1.at(-1)!.value)
   })
@@ -568,16 +572,20 @@ describe('heights from points', () => {
     await binned()
     const brazil = map!.geo!.features.find((f) => f.key === 'BRA')!
     // Sum of its three cities.
-    expect(series().heightFor(brazil)).toBeCloseTo(39.6, 6)
-    const runs = [...series().columnHeights().entries()].filter(([k]) => k.endsWith(':BRA'))
+    expect(series().elevation!.heightFor(brazil)).toBeCloseTo(39.6, 6)
+    const runs = [...series().elevation!.columnHeights().entries()].filter(([k]) =>
+      k.endsWith(':BRA'),
+    )
     const dots = runs.flatMap(([, h]) => [...h])
     const standing = dots.filter((e) => e > 0)
     // Each city on a dot of its own at this spacing; every other dot flat.
     expect(standing.length).toBe(3)
     expect(dots.length).toBeGreaterThan(standing.length)
     // The tallest dot in the world is Delhi's, at the tallest column.
-    const tallest = Math.max(...[...series().columnHeights().values()].flatMap((h) => [...h]))
-    expect(tallest).toBeCloseTo(series().heightCap(), 6)
+    const tallest = Math.max(
+      ...[...series().elevation!.columnHeights().values()].flatMap((h) => [...h]),
+    )
+    expect(tallest).toBeCloseTo(series().elevation!.heightCap(), 6)
   })
 
   it('combines the points on a dot with each aggregate', async () => {
@@ -591,7 +599,7 @@ describe('heights from points', () => {
     ]
     for (const [aggregate, expected] of cases) {
       await binned(aggregate)
-      expect(series().heightFor(india()), aggregate).toBeCloseTo(expected, 6)
+      expect(series().elevation!.heightFor(india()), aggregate).toBeCloseTo(expected, 6)
       map!.destroy()
     }
   })
@@ -611,16 +619,18 @@ describe('heights from points', () => {
   it('counts a region with no points as zero, and gives it no sum', async () => {
     await binned('count')
     const france = map!.geo!.features.find((f) => f.key === 'FRA')!
-    expect(series().heightFor(france)).toBe(0)
+    expect(series().elevation!.heightFor(france)).toBe(0)
     map!.destroy()
     await binned()
-    expect(series().heightFor(map!.geo!.features.find((f) => f.key === 'FRA')!)).toBeNull()
+    expect(
+      series().elevation!.heightFor(map!.geo!.features.find((f) => f.key === 'FRA')!),
+    ).toBeNull()
   })
 
   it('names the height and shows it in the tooltip as a measure of its own', async () => {
     await binned()
-    expect(series().heightIsDistinct).toBe(true)
-    expect(series().heightLabel()).toBe('sum of points')
+    expect(series().elevation!.heightIsDistinct).toBe(true)
+    expect(series().elevation!.heightLabel()).toBe('sum of points')
     const tip = vi.fn(() => '')
     map!.updateOptions({ tooltip: { formatter: tip } } as never)
     facesOf('BRA')[0]?.dispatchEvent(new window.PointerEvent('pointerover', { bubbles: true }))
@@ -633,11 +643,11 @@ describe('heights from points', () => {
     await binned()
     const brazil = map!.geo!.features.find((f) => f.key === 'BRA')!
     const tallest = Math.max(
-      ...[...series().columnHeights().entries()]
+      ...[...series().elevation!.columnHeights().entries()]
         .filter(([k]) => k.endsWith(':BRA'))
         .flatMap(([, h]) => [...h]),
     )
-    expect(series().drawnHeightFor(brazil)).toBeCloseTo(tallest, 6)
+    expect(series().elevation!.drawnHeightFor(brazil)).toBeCloseTo(tallest, 6)
   })
 
   it('ignores per when data is given, and says so', async () => {

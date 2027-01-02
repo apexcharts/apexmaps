@@ -125,7 +125,7 @@ shared an element then changing a bound class would delete the `apexmaps` class 
 the package would stop matching, leaving a map that renders correctly once and then silently loses all
 of its styling.
 
-## Story scenes
+## Story scenes, columns and spikes
 
 Stories are the opt-in `apexmaps/story` module. Register it once in your app code (`main.js` is a
 good place), before the first map with a story renders, on the `ApexMaps` class from the core
@@ -141,6 +141,18 @@ ApexMaps.use(story)
 Then `story` in `options` works as the ApexMaps README describes, and `el.value.map.story` steps it
 through a template ref. Without the module the map draws its own options, with no scenes, and the
 dev diagnostics give the import line.
+
+Pixel columns and spike series are the opt-in `apexmaps/elevation` module, registered the same way
+(`ApexMaps.use(story, elevation)` registers both):
+
+```js
+import { elevation } from 'apexmaps/elevation'
+
+ApexMaps.use(elevation)
+```
+
+Without it a pixel series with `height` draws flat dots, `geo.view.tilt: 'auto'` stays 0, and a
+spike series is skipped; the dev diagnostics give the import line.
 
 ## Using with Ignite UI
 

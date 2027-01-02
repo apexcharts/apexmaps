@@ -112,7 +112,7 @@ and follows the container. `height="100%"` hands the height to the container:
 The `<apx-map>` element is yours: class and style bindings land there (it is `display: block` by
 default). The element inside it belongs to the map.
 
-## Story scenes
+## Story scenes, columns and spikes
 
 Stories are the opt-in `apexmaps/story` module. Register it once in your app code (`main.ts` is a
 good place), before the first map with a story renders, on the `ApexMaps` class from the core
@@ -128,6 +128,18 @@ ApexMaps.use(story)
 Then `story` in `options` works as the ApexMaps README describes, and `map.map()?.story` steps it.
 Without the module the map draws its own options, with no scenes, and the dev diagnostics give the
 import line.
+
+Pixel columns and spike series are the opt-in `apexmaps/elevation` module, registered the same way
+(`ApexMaps.use(story, elevation)` registers both):
+
+```js
+import { elevation } from 'apexmaps/elevation'
+
+ApexMaps.use(elevation)
+```
+
+Without it a pixel series with `height` draws flat dots, `geo.view.tilt: 'auto'` stays 0, and a
+spike series is skipped; the dev diagnostics give the import line.
 
 ## Using with Ignite UI
 

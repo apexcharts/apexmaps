@@ -23,14 +23,17 @@
  * Past `BATCH_ITEMS` rows the renderer paints spikes as a few batched paths
  * instead of one element each, and the map finds them by proximity.
  *
- * @module series/Spike
+ * Part of the elevation module: the core functions it uses come in the
+ * `kit` the map hands over, so this file loads none of them.
+ *
+ * @module elevation/Spike
  */
 
-import { createScale, Scale } from '../scales/Scale'
-import { createSizeScale, SizeScale } from '../scales/SizeScale'
+import type { Scale } from '../scales/Scale'
+import type { SizeScale } from '../scales/SizeScale'
 import type { JoinResult } from '../data/Join'
 import type { Viewport } from '../geo/Viewport'
-import { projectVisible } from '../geo/Placement'
+import type { ElevationKit, SpikeSeriesView } from '../modules/hosts'
 import type {
   BubbleDatum,
   LonLat,
@@ -40,11 +43,8 @@ import type {
   SpikeSeriesOptions,
   WorldPoint,
 } from '../types'
-import type { SpikeSpec } from '../renderers/SvgRenderer'
-import { readNumber, readText } from './accessors'
-import { RowKeys } from './keys'
-import { rowPositions } from './positions'
-import { columnShades, radialAutoCap, rangeCap, rangeCapWarning } from './Pixel'
+import type { SpikeSpec } from './SpikeLayer'
+import { columnShades, radialAutoCap, rangeCap, rangeCapWarning } from './shared'
 
 const DEFAULT_COLOR = '#008FFB'
 const RAD = Math.PI / 180
@@ -106,7 +106,7 @@ interface SpikeLayout {
   depth: number
 }
 
-export class SpikeSeries {
+export class SpikeSeries implements SpikeSeriesView {
   static readonly type = 'spike' as const
   static readonly kind = 'spikes' as const
 
@@ -138,6 +138,7 @@ export class SpikeSeries {
   private scaleCap = Number.NaN
   private layoutCache: { k: number; spikes: SpikeLayout[] } | null = null
   private readonly shades = new Map<string, string>()
+  private readonly kit: ElevationKit
 
   constructor({
     config,
@@ -145,6 +146,7 @@ export class SpikeSeries {
     index,
     viewport,
     palette,
+    kit,
   }: {
     config: SpikeSeriesOptions
     geo: NormalizedGeo
@@ -152,7 +154,11 @@ export class SpikeSeries {
     viewport: Viewport
     /** The theme's categorical palette, row 1 first, as a bubble takes it. */
     palette?: readonly string[]
+    /** The core functions the series uses, handed over by the map. */
+    kit: ElevationKit
   }) {
+    this.kit = kit
+    const { createScale, readNumber, readText, RowKeys, rowPositions } = kit
     this.config = config
     this.index = index
     this.id = `s${index}`
@@ -257,7 +263,7 @@ export class SpikeSeries {
     this.scaleCap = cap
     let max = 0
     for (const v of this.values) if (v != null && v > max) max = v
-    return createSizeScale(this.values, {
+    return this.kit.createSizeScale(this.values, {
       scale: h.scale ?? 'linear',
       // Zero is the ground, as for a column: a spike's length starts from
       // nothing, and a negative value has nowhere to go but flat.
@@ -293,7 +299,7 @@ export class SpikeSeries {
         item.world = viewport.project(item.lonLat)
       } else {
         item.depth = 1
-        item.world = projectVisible(viewport, item.lonLat)
+        item.world = this.kit.projectVisible(viewport, item.lonLat)
       }
       // Where keyboard order and a box selection find the row: its base, when
       // that is on the visible face.
@@ -453,7 +459,7 @@ export class SpikeSeries {
     let shade = this.shades.get(fill)
     if (shade == null) {
       const s = Number.isFinite(shading) ? (shading as number) : DEFAULT_SHADING
-      shade = columnShades(fill, s).shaded
+      shade = columnShades(fill, s, this.kit).shaded
       this.shades.set(fill, shade)
     }
     return shade

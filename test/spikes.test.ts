@@ -15,7 +15,8 @@ import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
 import ApexMaps from '../src/ApexMaps'
 import { BubbleSeries } from '../src/series/Bubble'
-import { BATCH_ITEMS, SpikeSeries } from '../src/series/Spike'
+import { BATCH_ITEMS, SpikeSeries } from '../src/elevation/Spike'
+import { PixelColumns } from '../src/elevation/PixelColumns'
 import { PixelSeries } from '../src/series/Pixel'
 import { regionAnchor } from '../src/geo/Placement'
 
@@ -593,7 +594,8 @@ describe('pixel height on a globe', () => {
     return map
   }
 
-  const pixel = () => map!.series[0] as PixelSeries
+  // The series' height half, from the elevation module.
+  const pixel = () => (map!.series[0] as PixelSeries).elevation as PixelColumns
   const columnFaces = () => [...el.querySelectorAll<SVGPathElement>('path.apexmaps-column')]
 
   it('stands each dot up as a radial spike, not as a column', async () => {

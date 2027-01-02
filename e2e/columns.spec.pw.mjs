@@ -27,6 +27,8 @@ const pwDir =
   process.env.PLAYWRIGHT_DIR || path.resolve(here, '../../apexcharts-js/node_modules/playwright')
 const { chromium } = createRequire(import.meta.url)(pwDir)
 const BUNDLE = path.resolve(here, '../dist/apexmaps.min.js')
+// Columns and spikes are the opt-in elevation module.
+const ELEVATION = path.resolve(here, '../dist/apexmaps.elevation.min.js')
 const WORLD = JSON.parse(
   readFileSync(path.resolve(here, '../geo/world-countries-110m.json'), 'utf8'),
 )
@@ -56,6 +58,8 @@ async function mount(browser, spec) {
   page.on('pageerror', (e) => errors.push(e.message))
   await page.setContent(PAGE)
   await page.addScriptTag({ path: BUNDLE })
+  // After the core here; columns-motion loads it before, so both orders run.
+  await page.addScriptTag({ path: ELEVATION })
   await page.evaluate(
     async ({ world, data, spec }) => {
       const el = document.getElementById('map')
@@ -158,6 +162,56 @@ const CHECKS = {
       return min
     })
     return { ok: top >= 0, ev: `highest face ${top.toFixed(1)}px from the top of the plot` }
+  },
+
+  /**
+   * The column rules come from the elevation module's sheet, injected after
+   * the whole core sheet: each still computes as it did inside the core sheet.
+   */
+  async cascade(page) {
+    const read = () =>
+      page.evaluate(() => {
+        const face = document.querySelector('path.apexmaps-column')
+        const cs = (el) => getComputedStyle(el)
+        const lift = document.createElementNS('http://www.w3.org/2000/svg', 'g')
+        lift.setAttribute('class', 'apexmaps-column-lift is-rising')
+        document.querySelector('.apexmaps-layer-marks').appendChild(lift)
+        const out = {
+          sheet: !!document.getElementById('apexmaps-styles-elevation'),
+          transition: cs(face).transitionProperty,
+          liftEvents: cs(lift).pointerEvents,
+          liftAnimation: cs(lift).animationName,
+        }
+        face.classList.add('is-hovered')
+        out.hovered = cs(face).transitionDuration
+        face.classList.remove('is-hovered')
+        // The opacity eases over 150ms; read where it is heading, not its first frame.
+        face.style.transition = 'none'
+        face.classList.add('is-muted')
+        out.muted = cs(face).opacity
+        face.classList.remove('is-muted')
+        face.style.transition = ''
+        lift.remove()
+        return out
+      })
+    const r = await read()
+    await page.emulateMedia({ reducedMotion: 'reduce' })
+    const reduced = await read()
+    await page.emulateMedia({ reducedMotion: 'no-preference' })
+    const ok =
+      r.sheet &&
+      /fill/.test(r.transition) &&
+      /opacity/.test(r.transition) &&
+      r.liftEvents === 'none' &&
+      r.liftAnimation === 'apexmaps-lift' &&
+      /^0\.09s/.test(r.hovered) &&
+      r.muted === '0.25' &&
+      reduced.transition === 'none' &&
+      reduced.liftAnimation === 'none'
+    return {
+      ok,
+      ev: `sheet ${r.sheet}, transition ${r.transition}, hovered ${r.hovered}, muted ${r.muted}, lift ${r.liftEvents}/${r.liftAnimation}; reduced ${reduced.transition}/${reduced.liftAnimation}`,
+    }
   },
 }
 

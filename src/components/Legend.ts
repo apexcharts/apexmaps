@@ -16,27 +16,13 @@
 
 import { html, svg, remove, empty } from '../utils/dom'
 import { patternSwatch } from '../renderers/Paint'
-import { dotPath, dotTail, prismFaces } from '../geo/PixelGrid'
+import { dotPath, dotTail } from '../geo/PixelGrid'
 import { formatNumber } from '../scales/Scale'
 import { DEFAULT_LOCALE, fillTemplate } from '../core/Locale'
 import type { LegendItem, LegendOptions, PixelShape, SizeLegendEntry } from '../types'
 
 /** Matches `.apexmaps-legend-swatch` in the stylesheet, less its 1px border. */
 const SWATCH_SIZE = 12
-
-/**
- * The tallest reference column the height key draws, in pixels. The key is
- * always this tall, whatever its columns are, so a zoom that redraws it never
- * changes the legend's height and with it the plot's.
- */
-export const HEIGHT_KEY_TALLEST = 64
-
-/** One reference column in the height key: a value and how tall it stands on screen. */
-export interface HeightLegendEntry {
-  value: number
-  label: string
-  height: number
-}
 
 /**
  * How far from either end of a continuous bar, as a share of its length, the
@@ -66,13 +52,12 @@ export interface LegendSection {
   zero?: number | null
   /** Nested-circle size legend, for proportional symbols. */
   sizes?: SizeLegendEntry[]
-  /** Reference columns for a pixel map's heights, shortest first. */
-  heights?: HeightLegendEntry[]
   /**
-   * How the reference columns are drawn: as the map draws its own. `'spike'`
-   * draws the key of a spike series, at its base `width` in pixels.
+   * A key drawn elsewhere and shown as it is: the elevation module's height
+   * key. Its section keeps its own title, since a height is a measure of its
+   * own and not the colour `legend.title` names.
    */
-  heightShape?: { shape: PixelShape | 'spike'; tilt: number; shading?: number; width?: number }
+  figure?: HTMLElement
   /** Index of the series this section describes, for muting callbacks. */
   seriesIndex?: number
 }
@@ -91,10 +76,6 @@ export class Legend {
   options: LegendOptions
   /** `locale.sizeLegend`: the size key's accessible name, `{sizes}` filled in. */
   sizeLabel = DEFAULT_LOCALE.sizeLegend
-  /** `locale.heightLegend`: the height key's accessible name, `{heights}` filled in. */
-  heightLabel = DEFAULT_LOCALE.heightLegend
-  /** `locale.spikeLegend`: the spike key's accessible name, `{heights}` filled in. */
-  spikeLabel = DEFAULT_LOCALE.spikeLegend
   readonly onToggle: (classIndex: number, muted: boolean, seriesIndex: number) => void
   el: HTMLElement | null = null
   /** Muted class indices, keyed by series index. */
@@ -134,7 +115,7 @@ export class Legend {
       (s) =>
         (s.items && s.items.length) ||
         (s.sizes && s.sizes.length) ||
-        s.heights?.length ||
+        s.figure ||
         s.gradient?.length,
     )
     this.bars.clear()
@@ -169,13 +150,10 @@ export class Legend {
   private renderSection(section: LegendSection): HTMLElement {
     const wrap = html('div', { class: 'apexmaps-legend-section' })
 
-    // `legend.title` names the colour classes. The height key beside them is a
-    // different measure and keeps the name the height was given, as a section
-    // that asks to keep its own title (a Dorling layout's circles) does.
-    const title =
-      section.ownTitle || section.heights?.length
-        ? section.title
-        : (this.options.title ?? section.title)
+    // `legend.title` names the colour classes. A section that asks to keep its
+    // own title (a Dorling layout's circles, a height key) is a different
+    // measure and keeps the name it was given.
+    const title = section.ownTitle ? section.title : (this.options.title ?? section.title)
     if (title) {
       wrap.appendChild(html('div', { class: 'apexmaps-legend-title', text: title }))
     }
@@ -185,8 +163,8 @@ export class Legend {
       return wrap
     }
 
-    if (section.heights?.length) {
-      wrap.appendChild(this.heightLegend(section.heights, section.heightShape))
+    if (section.figure) {
+      wrap.appendChild(section.figure)
       return wrap
     }
 
@@ -504,151 +482,6 @@ export class Legend {
     )
 
     return html('div', { class: 'apexmaps-legend-size-wrap' }, [chart])
-  }
-
-  /**
-   * Reference columns side by side on one ground line, shortest first, each
-   * labelled with its value under its foot. Drawn in the map's own shape and
-   * tilt so a reader matches like with like, and in the text colour rather
-   * than a class colour: height is a measure of its own, and a coloured key
-   * would read as one more class. The sides are the same ink more opaque than
-   * the top, which is darker on a light page and lighter on a dark one, the
-   * way the map shades a dark class.
-   *
-   * Not interactive, like the bubble size key: a height is not a class, so
-   * there is nothing for a click to switch off.
-   */
-  private heightLegend(
-    heights: HeightLegendEntry[],
-    look: LegendSection['heightShape'] = { shape: 'hexagon', tilt: 35 },
-  ): HTMLElement {
-    const shape = look.shape
-    if (shape === 'spike') return this.spikeLegend(heights, look)
-    const half = 6
-    const slot = 44
-    const pad = 2
-    const cosT = Math.cos((Math.max(0, Math.min(60, look.tilt)) * Math.PI) / 180)
-    const shading = Math.max(0, Math.min(1, look.shading ?? 0.3))
-    // Room above the ground for the tallest column the key ever draws plus
-    // its cap, and below it for the rest of the foot and the label.
-    const capReach = (look.shape === 'hexagon' ? half / (Math.sqrt(3) / 2) : half) * cosT
-    const ground = pad + HEIGHT_KEY_TALLEST + capReach
-    const height = Math.ceil(ground + capReach + 14)
-    const width = slot * heights.length
-
-    const children: SVGElement[] = []
-    heights.forEach((entry, i) => {
-      const x = slot * i + slot / 2
-      const faces = prismFaces(shape, half, Math.max(0, entry.height), cosT, 2)
-      faces.sides.forEach((side, s) => {
-        children.push(
-          svg('path', {
-            d: dotPath(x, ground, side.tail, 2),
-            fill: 'currentColor',
-            'fill-opacity': (
-              0.3 +
-              (s === faces.sides.length - 1 && s > 0 ? 1.2 : 0.75) * shading
-            ).toFixed(3),
-          }),
-        )
-      })
-      children.push(
-        svg('path', {
-          d: dotPath(x, ground, faces.top, 2),
-          fill: 'currentColor',
-          'fill-opacity': 0.3,
-          stroke: 'currentColor',
-          'stroke-opacity': 0.35,
-          'stroke-width': 0.6,
-        }),
-      )
-      children.push(
-        svg('text', {
-          x,
-          y: height - 2,
-          'text-anchor': 'middle',
-          'font-size': 10,
-          fill: 'currentColor',
-          text: entry.label,
-        }),
-      )
-    })
-
-    const chart = svg(
-      'svg',
-      {
-        class: 'apexmaps-legend-heights',
-        width,
-        height,
-        viewBox: `0 0 ${width} ${height}`,
-        role: 'img',
-        'aria-label': fillTemplate(this.heightLabel, {
-          heights: heights.map((h) => h.label).join(', '),
-        }),
-      },
-      children,
-    )
-
-    return html('div', { class: 'apexmaps-legend-height-wrap' }, [chart])
-  }
-
-  /**
-   * Reference spikes side by side on one ground line, shortest first, each
-   * labelled under its foot: the spike key, drawn as the map draws a spike
-   * (the whole triangle, its right-hand half more opaque) at the series' own
-   * width, in the text colour for the reason the column key gives.
-   */
-  private spikeLegend(
-    heights: HeightLegendEntry[],
-    look: NonNullable<LegendSection['heightShape']>,
-  ): HTMLElement {
-    const slot = 40
-    const pad = 2
-    const half = Math.max(1, Math.min(12, (look.width ?? 7) / 2))
-    const shading = Math.max(0, Math.min(1, look.shading ?? 0.3))
-    const ground = pad + HEIGHT_KEY_TALLEST
-    const height = Math.ceil(ground + 14)
-    const width = slot * heights.length
-    const children: SVGElement[] = []
-    heights.forEach((entry, i) => {
-      const x = slot * i + slot / 2
-      const tip = ground - Math.max(0, entry.height)
-      children.push(
-        svg('path', {
-          d: `M${x - half},${ground}L${x},${tip}L${x + half},${ground}Z`,
-          fill: 'currentColor',
-          'fill-opacity': 0.35,
-        }),
-        svg('path', {
-          d: `M${x},${ground}L${x},${tip}L${x + half},${ground}Z`,
-          fill: 'currentColor',
-          'fill-opacity': (0.2 + shading).toFixed(3),
-        }),
-        svg('text', {
-          x,
-          y: height - 2,
-          'text-anchor': 'middle',
-          'font-size': 10,
-          fill: 'currentColor',
-          text: entry.label,
-        }),
-      )
-    })
-    const chart = svg(
-      'svg',
-      {
-        class: 'apexmaps-legend-heights apexmaps-legend-spikes',
-        width,
-        height,
-        viewBox: `0 0 ${width} ${height}`,
-        role: 'img',
-        'aria-label': fillTemplate(this.spikeLabel, {
-          heights: heights.map((h) => h.label).join(', '),
-        }),
-      },
-      children,
-    )
-    return html('div', { class: 'apexmaps-legend-height-wrap' }, [chart])
   }
 
   private mutedFor(seriesIndex: number): Set<number> {

@@ -31,6 +31,8 @@ const pwDir =
 const playwright = createRequire(import.meta.url)(pwDir)
 const BROWSERS = (process.env.BROWSERS || 'chromium').split(',')
 const BUNDLE = path.resolve(here, '../dist/apexmaps.min.js')
+// Columns and spikes are the opt-in elevation module.
+const ELEVATION = path.resolve(here, '../dist/apexmaps.elevation.min.js')
 const WORLD = JSON.parse(
   readFileSync(path.resolve(here, '../geo/world-countries-110m.json'), 'utf8'),
 )
@@ -54,6 +56,7 @@ async function mount(browser, options) {
   page.on('pageerror', (e) => errors.push(e.message))
   await page.setContent(PAGE)
   await page.addScriptTag({ path: BUNDLE })
+  await page.addScriptTag({ path: ELEVATION })
   await page.evaluate(
     async ({ world, options }) => {
       window.map = new window.ApexMaps(document.getElementById('map'), {
@@ -209,6 +212,53 @@ const CHECKS = {
     return {
       ok: r.far > 0 && r.clip === 'clipPath' && r.rule === 'evenodd',
       ev: `${r.far} far spikes in the file, clip ${r.clip} (${r.rule})`,
+    }
+  },
+
+  /**
+   * The spike rules come from the elevation module's sheet, injected after
+   * the whole core sheet: each still computes as it did inside the core sheet.
+   */
+  async cascade(browser) {
+    const { page, errors } = await mount(browser, {
+      series: [{ type: 'spike', data: POINTS.slice(0, 40) }],
+    })
+    const read = () =>
+      page.evaluate(() => {
+        const spike = document.querySelector('g.apexmaps-spike')
+        const half = spike.querySelector('path')
+        const cs = (el) => getComputedStyle(el)
+        const out = {
+          sheet: !!document.getElementById('apexmaps-styles-elevation'),
+          group: cs(spike).transitionProperty,
+          half: cs(half).transitionProperty,
+        }
+        spike.classList.add('is-hovered')
+        out.hovered = cs(half).transitionDuration
+        spike.classList.remove('is-hovered')
+        // The opacity eases over 150ms; read where it is heading, not its first frame.
+        spike.style.transition = 'none'
+        spike.classList.add('is-muted')
+        out.muted = cs(spike).opacity
+        spike.classList.remove('is-muted')
+        spike.style.transition = ''
+        return out
+      })
+    const r = await read()
+    await page.emulateMedia({ reducedMotion: 'reduce' })
+    const reduced = await read()
+    await page.close()
+    const ok =
+      r.sheet &&
+      r.group === 'opacity' &&
+      r.half === 'fill' &&
+      /^0\.09s/.test(r.hovered) &&
+      r.muted === '0.25' &&
+      reduced.half === 'none' &&
+      !errors.length
+    return {
+      ok,
+      ev: `sheet ${r.sheet}, group ${r.group}, halves ${r.half}, hovered ${r.hovered}, muted ${r.muted}; reduced ${reduced.half}${errors.length ? ` errors ${errors}` : ''}`,
     }
   },
 }

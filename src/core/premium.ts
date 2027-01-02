@@ -23,14 +23,17 @@
  * `pixelMap` is priced with `gridLayout`: both keep the choropleth's data and
  * replace the way the geography is drawn, which is the line above.
  *
- * `elevation` is that third dimension. It is on whenever the options tip the
- * map back (`geo.view.tilt` above 0, including `'auto'` when a pixel series has
- * height), stand a pixel series' height off a globe, or stand a spike series
- * radially off one (`direction: 'radial'`). Pixel columns therefore carry both
+ * `elevation` is that third dimension: the marks, not the view. It is on when
+ * the options stand pixel columns up under a tilt (`geo.view.tilt` above 0,
+ * including `'auto'`, which resolves to 35 when a pixel series has height),
+ * stand a pixel series' height off a globe, or stand a spike series radially
+ * off one (`direction: 'radial'`). Pixel columns therefore carry both
  * `pixelMap` and `elevation`, which to a buyer on one plan is one key. It is
  * read from the options, never from what is in view, so a globe turning a
  * spike past the limb cannot bring the watermark and take it away.
  *
+ * A tilted view with nothing standing on it is free: `geo.view.tilt` is a core
+ * camera option, like `setView`, and tipping a choropleth back adds no mark.
  * A spike series standing up the screen is free on any map, the globe
  * included: it is a point magnitude mark, which the line above already gives
  * away with bubbles, drawn flat on the screen. That is also why `'up'` is the
@@ -65,6 +68,10 @@
  * without it the map draws the page's own options, and a watermark for scenes
  * nobody sees would be a charge for nothing. `chart.context: 'story'`, the 1.x
  * alias from before the story engine, stays gated in the core as it shipped.
+ * Likewise `elevation` counts only once the elevation module is registered:
+ * without it a pixel series' height is drawn flat, `'auto'` resolves to no
+ * tilt, and a spike series is skipped, so nothing stands off the map to
+ * charge for. `pixelMap` still counts for the flat dots, which the core draws.
  *
  * One member of the free tier is there deliberately rather than by omission.
  * Accessibility is never gated: a watermark

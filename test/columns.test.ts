@@ -15,9 +15,12 @@ import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { geoPath } from 'd3-geo'
 import ApexMaps from '../src/ApexMaps'
-import { dotTail, prismFaces } from '../src/geo/PixelGrid'
+import { dotTail } from '../src/geo/PixelGrid'
+import { prismFaces as prismFacesWith } from '../src/elevation/prism'
+import { columnShades as columnShadesWith } from '../src/elevation/shared'
+import { elevationKit } from '../src/modules/kit'
 import { Viewport } from '../src/geo/Viewport'
-import { columnShades, PixelSeries } from '../src/series/Pixel'
+import { PixelSeries } from '../src/series/Pixel'
 import { parseColor, rgbToOklab } from '../src/scales/Color'
 
 const WORLD = JSON.parse(
@@ -25,6 +28,19 @@ const WORLD = JSON.parse(
 )
 
 const RAD = Math.PI / 180
+
+/** The module's column outline, with the core's dot outline it is handed in the kit. */
+const prismFaces = (
+  shape: Parameters<typeof prismFacesWith>[0],
+  half: number,
+  height: number,
+  cosT: number,
+  precision: number,
+) => prismFacesWith(shape, half, height, cosT, precision, dotTail)
+
+/** The module's face colours, with the core's colour functions from the kit. */
+const columnShades = (base: string, shading: number) =>
+  columnShadesWith(base, shading, elevationKit)
 
 /** Every vertex a path's commands reach, arcs by their end points. */
 function vertices(d: string): [number, number][] {
@@ -326,10 +342,9 @@ describe('pixel columns', () => {
 
   it('lays the dots flat on the tilted ground', async () => {
     await draw({ height: undefined }, { geo: { view: { tilt: 35 } } })
-    const ry = Math.round(((series() as unknown as { columnHalf: number }).columnHalf || 0) * 1000)
-    expect(ry).toBeGreaterThan(0)
     // An ellipse, r by r cos 35.
     const arc = /a([\d.]+),([\d.]+) 0 1,0/.exec(pixel('BRA')!.getAttribute('d')!)!
+    expect(Number(arc[1])).toBeGreaterThan(0)
     expect(Number(arc[2]) / Number(arc[1])).toBeCloseTo(Math.cos(35 * RAD), 2)
   })
 
@@ -440,7 +455,7 @@ describe('pixel columns', () => {
     await map!.updateOptions({ chart: { height: 300 } } as never)
     expect(map!.viewport.height).toBe(300)
     // The ceiling of the new plot, not the height the old one allowed.
-    expect(series().heightCap()).toBeLessThanOrEqual(0.15 * 300 + 1e-9)
+    expect(series().elevation!.heightCap()).toBeLessThanOrEqual(0.15 * 300 + 1e-9)
     let top = Infinity
     for (const face of faces()) {
       for (const [, y] of vertices(face.getAttribute('d')!)) top = Math.min(top, y)
@@ -459,27 +474,27 @@ describe('pixel columns', () => {
 
   it('draws the automatic height at eight rows, between 24px and 15% of the plot', async () => {
     await draw()
-    const cap = series().heightCap()
+    const cap = series().elevation!.heightCap()
     expect(cap).toBeGreaterThanOrEqual(24)
     expect(cap).toBeLessThanOrEqual(0.15 * 460 + 1e-9)
     // The tallest region stands at the cap.
     const can = map!.geo!.features.find((f) => f.key === 'CAN')!
-    expect(series().drawnHeightFor(can)).toBeCloseTo(cap, 6)
+    expect(series().elevation!.drawnHeightFor(can)).toBeCloseTo(cap, 6)
   })
 
   it('honours an explicit range and leaves that much room', async () => {
     await draw({ height: { range: [4, 50] } })
-    expect(series().heightCap()).toBe(50)
+    expect(series().elevation!.heightCap()).toBe(50)
     const usa = map!.geo!.features.find((f) => f.key === 'USA')!
     // Linear from zero: 10 of 90 is a ninth of the way from 4 to 50.
-    expect(series().drawnHeightFor(usa)).toBeCloseTo(4 + (46 * 10) / 90, 6)
+    expect(series().elevation!.drawnHeightFor(usa)).toBeCloseTo(4 + (46 * 10) / 90, 6)
   })
 
   it('shares a total between its dots with per: dot', async () => {
     await draw({ height: { field: 'people', per: 'dot' } })
     for (const row of DATA) {
       const feature = map!.geo!.features.find((f) => f.key === row.iso_a3)!
-      const share = series().heightFor(feature)!
+      const share = series().elevation!.heightFor(feature)!
       expect(share * dots(pixel(row.iso_a3)), row.iso_a3).toBeCloseTo(row.people, 6)
     }
   })
@@ -527,7 +542,7 @@ describe('pixel columns', () => {
       const ground = (
         map as unknown as { anchors: Map<number, { world: [number, number] }> }
       ).anchors.get(india.index)!.world
-      return { rise: series().drawnHeightFor(india), anchor, ground }
+      return { rise: series().elevation!.drawnHeightFor(india), anchor, ground }
     }
     await draw({}, { tooltip: { followCursor: false } })
     let { rise, anchor, ground } = anchorOf()
@@ -656,7 +671,7 @@ describe('where columns are not drawn', () => {
     await draw({ height: { range: [0, 2000] } })
     expect(faces().length).toBeGreaterThan(0)
     expect(dots(pixel('BRA'))).toBeGreaterThan(0)
-    expect(series().heightCap()).toBeCloseTo(0.5 * 460, 6)
+    expect(series().elevation!.heightCap()).toBeCloseTo(0.5 * 460, 6)
     let top = Infinity
     for (const face of faces()) {
       for (const [, y] of vertices(face.getAttribute('d')!)) top = Math.min(top, y)
@@ -667,7 +682,7 @@ describe('where columns are not drawn', () => {
 
   it('does not warn about a range that fits', async () => {
     await draw({ height: { range: [0, 60] } })
-    expect(series().heightCap()).toBe(60)
+    expect(series().elevation!.heightCap()).toBe(60)
     expect(map!.warnings.join('\n')).not.toMatch(/height\.range/)
   })
 })
@@ -753,7 +768,7 @@ describe('height advice', () => {
     await draw({ data: DATA.map((d, i) => ({ ...d, value: i === 0 ? -5 : d.value })) })
     expect(advice()).toMatch(/1 region\(s\) have a negative height value and are drawn flat/)
     const usa = map!.geo!.features.find((f) => f.key === 'USA')!
-    expect(series().drawnHeightFor(usa)).toBe(0)
+    expect(series().elevation!.drawnHeightFor(usa)).toBe(0)
     expect(facesOf('USA')).toHaveLength(0)
   })
 

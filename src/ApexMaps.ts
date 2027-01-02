@@ -74,8 +74,6 @@ import { LevelReveal, orderFromPoint } from './renderers/LevelReveal'
 import type { RevealMark } from './renderers/LevelReveal'
 import { LayoutMorph } from './renderers/LayoutMorph'
 import type { MorphPair } from './renderers/LayoutMorph'
-import { ColumnMotion } from './renderers/ColumnMotion'
-import type { ColumnTween } from './renderers/ColumnMotion'
 import {
   serializeSvg,
   embedImages,
@@ -92,22 +90,12 @@ import { markKeyOf } from './series/keys'
 import { ArcSeries } from './series/Arc'
 import { LineSeries } from './series/Line'
 import { HexbinSeries } from './series/Hexbin'
-import { SpikeSeries } from './series/Spike'
-import {
-  CAP_SHARE,
-  DEFAULT_TILT,
-  heightOptionsOf,
-  PixelSeries,
-  pixelHeightCap,
-  RADIAL_CAP_SHARE,
-  radialRoomLimit,
-  wantsColumns,
-} from './series/Pixel'
-import type { ColumnFaceSpec, ColumnHeights } from './series/Pixel'
+import { PixelSeries } from './series/Pixel'
+import { isSpike } from './series/kinds'
+import type { AnySeries, ItemSeries } from './series/kinds'
 import type { HexBin } from './geo/Hexbin'
-import { clusterLevel, levelScale } from './geo/Cluster'
 import { BaseFeatures } from './series/BaseFeatures'
-import { HEIGHT_KEY_TALLEST, Legend } from './components/Legend'
+import { Legend } from './components/Legend'
 import type { LegendSection } from './components/Legend'
 import { Tooltip } from './components/Tooltip'
 import { Labels, labelAnchor, mainPart } from './components/Labels'
@@ -162,7 +150,6 @@ import type {
   NormalizedFeature,
   NormalizedGeo,
   Padding,
-  PixelSeriesOptions,
   ProjectionName,
   ProjectionSpec,
   ResolvedOptions,
@@ -184,13 +171,16 @@ import { installModule } from './modules/contract'
 import type { ApexMapsModule, ModuleName } from './modules/contract'
 import { findModule, isModule, moduleNote } from './modules/registry'
 import type {
+  ElevationHost,
+  ElevationModule,
   ElevationRuntime,
+  SpikeSeriesView,
   StoryEventSink,
   StoryMapHost,
   StoryModule,
   StoryRuntime,
 } from './modules/hosts'
-import { storyKit } from './modules/kit'
+import { elevationKit, storyKit } from './modules/kit'
 
 /** The opt-in modules a map looks for, in the order it attaches them. */
 const MODULE_NAMES: readonly ModuleName[] = ['story', 'elevation']
@@ -222,18 +212,6 @@ const LEVEL_TRANSITION = 280
 const LEVEL_REVEAL_SPREAD = 180
 
 /**
- * How long a pixel map's grow ripple takes to reach its furthest column, and
- * how long each column takes to rise, in ms at the normal animation speed.
- * Measured on the prototype: at these the ripple reads as one wave crossing
- * the map, with each column still visibly rising as the next starts.
- */
-const GROW_SPREAD = 600
-const GROW_EACH = 450
-
-/** `states.hover.lift` when unset, in pixels at the opening zoom. */
-const DEFAULT_LIFT = 6
-
-/**
  * Width of a left or right legend column, in pixels, unless `legend.width` says
  * otherwise. Fixed rather than measured because the plot is sized before the
  * legend has any content to measure, and a plot that resizes once the legend
@@ -262,17 +240,6 @@ const TOUCH_EVENTS = ['pointerdown', 'pointermove', 'pointerup', 'pointercancel'
 /** A screen-space box, as `[[x0, y0], [x1, y1]]`. */
 type ScreenRect = [ScreenPoint, ScreenPoint]
 
-/** Anything the renderer can draw. */
-export type AnySeries =
-  | ChoroplethSeries
-  | BubbleSeries
-  | ArcSeries
-  | LineSeries
-  | MarkerSeries
-  | HexbinSeries
-  | SpikeSeries
-  | BaseFeatures
-
 /** The series kinds bound to geometry, which are the ones a drilldown applies to. */
 type FeatureSeries = ChoroplethSeries | BaseFeatures
 
@@ -280,16 +247,13 @@ function isFeatureSeries(series: AnySeries): series is FeatureSeries {
   return series.kind === 'features'
 }
 
-/** The series whose rows are marks a reader can walk to one by one: points and routes. */
-type ItemSeries = BubbleSeries | MarkerSeries | ArcSeries | LineSeries | SpikeSeries
-
 function isItemSeries(series: AnySeries): series is ItemSeries {
   return (
     series instanceof BubbleSeries ||
     series instanceof MarkerSeries ||
     series instanceof ArcSeries ||
     series instanceof LineSeries ||
-    series instanceof SpikeSeries
+    isSpike(series)
   )
 }
 
@@ -475,7 +439,7 @@ class ApexMaps extends BaseChart {
     | LineSeries
     | MarkerSeries
     | HexbinSeries
-    | SpikeSeries
+    | SpikeSeriesView
   )[] = []
   /** What actually gets drawn: the series, or the basemap when there are none. */
   renderTargets: AnySeries[] = []
@@ -627,37 +591,18 @@ class ApexMaps extends BaseChart {
    */
   private _fitTarget: unknown = null
   /**
-   * The tallest column each pixel series with height may draw, by series index,
-   * in screen pixels at the opening zoom. Measured while fitting, because the
-   * fit leaves exactly this much room above the tilted ground, and handed to
-   * the series so the columns are exactly as tall as the room made for them.
-   */
-  private _heightCaps = new Map<number, number>()
-  /**
    * The options the viewport's tilt and headroom were worked out from (see
    * `_tiltViewKey`). An update that changes them refits; one that does not
    * leaves the map exactly where it is.
    */
   private _builtTiltView = ''
   /**
-   * The grow or tween each pixel series' columns are in, by series id: the
-   * motion, the series it paints, the heights it is heading for, and the runs
-   * it keeps faces for while it plays (see `_drawColumns`).
-   */
-  private _columnMotion = new Map<
-    string,
-    { motion: ColumnMotion; series: PixelSeries; to: ColumnHeights; keep: Set<string> }
-  >()
-  /** The heights each pixel series' columns were last left standing at, by series id. */
-  private _columnDrawn = new Map<string, ColumnHeights>()
-  /**
    * Set for the length of a draw that follows a data update or a legend toggle,
    * so the columns tween to their new heights. Any other draw (a resize, a new
-   * level, a new tilt) puts them straight where they belong.
+   * level, a new tilt) puts them straight where they belong (see the elevation
+   * module's `drawColumns`).
    */
   private _columnTween = false
-  /** The zoom level the height key was last drawn for, since columns ride the zoom. */
-  private _heightKeyLevel: number | null = null
   private _enterTimer: ReturnType<typeof setTimeout> | null = null
   private _attribution: HTMLElement | null = null
   /** `geo.tiles`. Built with the renderer, empty until a URL is configured. */
@@ -1842,7 +1787,11 @@ class ApexMaps extends BaseChart {
           : this.geo.collection
     if (!keepRotation && fit !== 'world') this._turnToward(target, projection, fit)
     this._fitTarget = target
-    this._fitWithHeadroom(target, padding)
+    // The elevation module leaves room in the fit for columns above a tilted
+    // ground and for marks standing off a globe; without it there are none.
+    const elevation = this._elevationRuntime
+    if (elevation) elevation.fit(target, padding, this.config.series ?? [], this.geo)
+    else this.viewport.fit(target, padding)
     if (keepRotation) this.viewport.setRotation(keepRotation)
 
     this._rebuildAnchors()
@@ -1965,8 +1914,9 @@ class ApexMaps extends BaseChart {
   /**
    * The tilt the map is drawn at, from the options alone: `geo.view.tilt` as a
    * number, or for `'auto'` (the default) 35 degrees when a pixel series has
-   * height and 0 otherwise. A globe and a tile underlay draw untilted, and
-   * `_warnTilt` says why when a tilt was asked for.
+   * height and the elevation module is there to stand it up, and 0 otherwise.
+   * A globe and a tile underlay draw untilted, and `_warnTilt` says why when a
+   * tilt was asked for.
    *
    * Read from the options rather than the drawn map so the licence gate, which
    * has to be recomputable from the config, gives the same answer as the draw.
@@ -1980,7 +1930,7 @@ class ApexMaps extends BaseChart {
     if (typeof asked === 'number') {
       return Number.isFinite(asked) ? Math.max(0, Math.min(MAX_TILT, asked)) : 0
     }
-    return series.some((s) => wantsColumns(s as never)) ? DEFAULT_TILT : 0
+    return this._elevationRuntime?.autoTilt(series) ?? 0
   }
 
   /** Whether the options draw the map on a globe, read from the options alone. */
@@ -1995,111 +1945,8 @@ class ApexMaps extends BaseChart {
    * (height switched on, a tilt set, a taller range) the map refits.
    */
   private _tiltViewKey(): string {
-    const globe = this._onGlobe()
-    const columns = (this.config.series ?? []).map((s, i) => {
-      if (
-        s.visible !== false &&
-        ((s.type === 'spike' && s.direction === 'radial') ||
-          (globe && s.type === 'pixel' && !!heightOptionsOf(s)))
-      ) {
-        return `${i}|radial|${JSON.stringify(heightOptionsOf(s as never)?.range ?? null)}`
-      }
-      if (!wantsColumns(s as never)) return ''
-      const p = s as PixelSeriesOptions
-      const h = typeof p.height === 'object' ? p.height : {}
-      return `${i}|${JSON.stringify(h.range ?? null)}|${p.spacing}|${p.shape}|${p.lattice}`
-    })
-    return `${this._resolveTilt()}|${columns.join(';')}`
-  }
-
-  /**
-   * How much room a globe's radial marks need past the limb: the largest
-   * explicit tallest, in pixels, and the largest automatic one, as a share of
-   * the radius. Null when nothing stands radially off it. Spikes standing up
-   * the screen ask for none, as bubbles do not.
-   */
-  private _radialHeadroom(): { px: number; share: number } | null {
-    let px = 0
-    let share = 0
-    let any = false
-    // An explicit tallest is held to the same limit the series draw at, or a
-    // range taller than the plot would squeeze the globe to a point.
-    const limit = radialRoomLimit(this.viewport)
-    for (const s of this.config.series ?? []) {
-      if (s.visible === false) continue
-      let range: [number, number] | undefined
-      if (s.type === 'spike' && s.direction === 'radial') range = s.height?.range
-      // Whatever its grid: a globe draws a screen grid on the geo grid, so its
-      // dots stand off the globe as spikes all the same.
-      else if (s.type === 'pixel' && heightOptionsOf(s)) range = heightOptionsOf(s)?.range
-      else continue
-      any = true
-      if (range && Number.isFinite(range[1]) && range[1] >= 0) {
-        px = Math.max(px, Math.min(range[1], limit))
-      } else share = RADIAL_CAP_SHARE
-    }
-    return any ? { px, share } : null
-  }
-
-  /**
-   * Fit the projection, leaving room above a tilted ground for the tallest
-   * column, and record each series' tallest column.
-   *
-   * The automatic tallest column is eight lattice rows as seen on screen, and
-   * the rows' size depends on the fit it is making room in, so the fit runs
-   * twice when it has to: once with room for the largest the automatic height
-   * can be, then with room for what it came to. The second fit can only be
-   * larger, with taller rows, so the height measured after the first always
-   * fits inside it, and that is the height the columns are drawn at.
-   */
-  private _fitWithHeadroom(target: unknown, padding: Padding): void {
-    const geo = this.geo
-    this._heightCaps = new Map()
-    // A globe whose marks stand radially off it leaves room round the disc for
-    // the tallest of them, which stands its whole length where it meets the
-    // limb: a globe filling the plot would have those cut off by the plot's
-    // edge, which is exactly where they show. The automatic tallest is a share
-    // of the radius, so the shrink is worked out from the first fit, in one go.
-    const radial = this.viewport.isGlobeView ? this._radialHeadroom() : null
-    if (radial) {
-      this.viewport.fit(target, padding)
-      const r = this.viewport.projection?.scale() ?? 0
-      // Held to the limit the series hold their tallest to: a globe fitted to a
-      // region can have a radius many times the plot, and a share of that
-      // would leave no room for the globe at all.
-      const room = Math.min(
-        radialRoomLimit(this.viewport),
-        Math.max(radial.px, (r * radial.share) / (1 + radial.share)),
-      )
-      if (room > 0.5) this.viewport.fit(target, growPadding(padding, room))
-      return
-    }
-    const pixels = (this.config.series ?? [])
-      .map((s, i) => [s, i] as const)
-      .filter(([s]) => wantsColumns(s as never)) as (readonly [PixelSeriesOptions, number])[]
-    if (!geo || !(this.viewport.tilt > 0) || !pixels.length) {
-      this.viewport.fit(target, padding)
-      return
-    }
-    const measure = () => {
-      let tallest = 0
-      for (const [series, i] of pixels) {
-        const cap = pixelHeightCap(this.viewport, series, geo) ?? 0
-        this._heightCaps.set(i, cap)
-        tallest = Math.max(tallest, cap)
-      }
-      return tallest
-    }
-    const shorter = Math.min(this.viewport.width, this.viewport.height)
-    const explicit = pixels.every(([s]) => {
-      const range = typeof s.height === 'object' ? s.height.range : undefined
-      return !!range && Number.isFinite(range[1])
-    })
-    const first = explicit ? measure() : Math.max(CAP_SHARE * shorter, measure())
-    this.viewport.fit(target, padding, first)
-    if (explicit) return
-    const room = measure()
-    if (Math.abs(room - first) > 0.5) this.viewport.fit(target, padding, room)
+    const columns = this._elevationRuntime?.viewKey(this.config.series ?? [], this._onGlobe()) ?? ''
+    return `${this._resolveTilt()}|${columns}`
   }
 
   private _constructSeries(geo: NormalizedGeo): void {
@@ -2162,17 +2009,21 @@ class ApexMaps extends BaseChart {
             }),
           )
           break
-        case 'spike':
+        case 'spike': {
+          // Drawn by the elevation module. Without it the series is skipped,
+          // as an unknown type is, and the note says what to load.
+          const elevation = this._elevationRuntime
+          if (!elevation) {
+            if (!this._moduleMismatch.has('elevation')) {
+              this.warnings.push(moduleNote({ kind: 'spike', index: i }))
+            }
+            break
+          }
           this.series.push(
-            new SpikeSeries({
-              config: cfg,
-              geo,
-              index: i,
-              viewport: this.viewport,
-              palette,
-            }),
+            elevation.spikeSeries({ config: cfg, geo, index: i, viewport: this.viewport, palette }),
           )
           break
+        }
         case 'hexbin':
           this.series.push(
             new HexbinSeries({
@@ -2182,7 +2033,18 @@ class ApexMaps extends BaseChart {
             }),
           )
           break
-        case 'pixel':
+        case 'pixel': {
+          // The height half comes from the elevation module; without it the
+          // dots are drawn flat, and the note says what to load.
+          const elevation = this._elevationRuntime
+          const height = cfg.height
+          if (
+            !elevation &&
+            !this._moduleMismatch.has('elevation') &&
+            (height === true || (typeof height === 'object' && height !== null))
+          ) {
+            this.warnings.push(moduleNote({ kind: 'height', index: i }))
+          }
           this.series.push(
             new PixelSeries({
               config: cfg,
@@ -2193,10 +2055,11 @@ class ApexMaps extends BaseChart {
               theme: featureTheme,
               dark: this._isDark(),
               noData: this.config.locale?.noData,
-              heightCap: () => this._heightCaps.get(i),
+              columns: elevation ? (series) => elevation.pixelColumns(series) : undefined,
             }),
           )
           break
+        }
         case 'choropleth':
         case undefined:
           this.series.push(
@@ -2488,7 +2351,7 @@ class ApexMaps extends BaseChart {
           break
 
         case 'spikes':
-          this._drawSpikes(series as SpikeSeries)
+          this._elevationRuntime?.drawSpikes(series as SpikeSeriesView)
           break
 
         case 'bins':
@@ -2521,22 +2384,6 @@ class ApexMaps extends BaseChart {
     }
   }
 
-  /** Draw a spike series at the current zoom, far spikes clipped outside the globe. */
-  private _drawSpikes(series: SpikeSeries): void {
-    if (!this.renderer) return
-    this.renderer.drawSpikes({
-      spikes: series.spikes(this.viewport.camera.k || 1),
-      seriesId: series.id,
-      batched: series.batched,
-      opacity: series.config.opacity ?? 0.9,
-      stroke: series.config.stroke,
-      disc: series.direction === 'radial' ? series.disc() : null,
-    })
-    // A spike that has just turned into view past the limb is a new element,
-    // which has not been told about the selection yet.
-    if (this.selection.size) this._applySelectionStyles()
-  }
-
   private _drawFeatureSeries(series: FeatureSeries): void {
     if (!this.renderer || !this.geo) return
     this.renderer.drawFeatures({
@@ -2550,227 +2397,9 @@ class ApexMaps extends BaseChart {
     })
     // Every pass for a pixel series, columns or not, so one that loses its
     // height has its faces taken down.
-    if (series instanceof PixelSeries) this._drawColumns(series)
-  }
-
-  /**
-   * Stand a pixel series' columns at their heights: tweened there after a data
-   * update or a legend toggle, put there directly by any other draw.
-   *
-   * A tween starts from the heights on screen, which mid-way through another
-   * tween or the grow are that motion's current frame, so a second update
-   * carries on from where the columns are. A draw that is not an update (a
-   * resize, or a legend that changed height and refitted the plot) leaves a
-   * motion of the same series running when it is still heading for the same
-   * heights: each frame builds the outlines from the series as it stands, so the
-   * columns follow the new projection without starting over.
-   */
-  private _drawColumns(series: PixelSeries): void {
-    if (!this.renderer) return
-    const id = series.id
-    const target = series.columnHeights()
-    const playing = this._columnMotion.get(id)
-    if (playing?.motion.running) {
-      if (!this._columnTween && playing.series === series && sameHeights(playing.to, target)) {
-        this._paintColumns(series, playing.motion.current(), playing.keep)
-        return
-      }
-      playing.motion.stop()
+    if (series instanceof PixelSeries) {
+      this._elevationRuntime?.drawColumns(series, this._columnTween)
     }
-    this._columnMotion.delete(id)
-    const from = playing?.motion.running === false ? playing.motion.current() : undefined
-    const start = from ?? this._columnDrawn.get(id)
-
-    if (this._columnTween && start && target.size && !sameHeights(start, target)) {
-      const duration = this._columnMotionMs(series)
-      if (duration > 0) {
-        const tweens: ColumnTween[] = []
-        for (const [key, to] of target)
-          tweens.push({ key, from: start.get(key) ?? null, to, delay: 0 })
-        if (this._playColumns(series, target, tweens, duration, 'cubicInOut')) return
-      }
-    }
-    this._paintColumns(series, target, null)
-  }
-
-  /**
-   * Start a grow or a tween. False when there was nothing to play, in which
-   * case the caller paints the final heights itself.
-   */
-  private _playColumns(
-    series: PixelSeries,
-    to: ColumnHeights,
-    tweens: ColumnTween[],
-    duration: number,
-    ease: string,
-  ): boolean {
-    // Faces for every run that stands above the ground at either end, kept
-    // for the whole motion, so none is created or removed mid-way and each
-    // frame is a rewrite of outlines alone.
-    const keep = new Set<string>()
-    for (const tween of tweens) {
-      if (tween.to.some((e) => e > 0) || tween.from?.some((e) => e > 0)) keep.add(tween.key)
-    }
-    const motion = ColumnMotion.run({
-      tweens,
-      duration,
-      ease,
-      paint: (heights, done) => {
-        if (done) {
-          this._columnMotion.delete(series.id)
-          this._paintColumns(series, heights, null)
-        } else {
-          this._paintColumns(series, heights, keep)
-        }
-      },
-    })
-    if (!motion) return false
-    this._columnMotion.set(series.id, { motion, series, to, keep })
-    return true
-  }
-
-  /**
-   * Write a pixel series' columns at the given heights. A frame of a motion
-   * (`keep` set) rewrites outlines only when every face is already there;
-   * anything else goes through the full draw, which creates and orders faces
-   * and gives them their fills, and then the selection and the hover are put
-   * back on them.
-   */
-  private _paintColumns(
-    series: PixelSeries,
-    heights: ColumnHeights,
-    keep: ReadonlySet<string> | null,
-  ): void {
-    if (!this.renderer) return
-    const faces = series.columnFaces(heights, keep ?? undefined)
-    if (!keep || !this.renderer.moveColumns({ faces, seriesId: series.id })) {
-      this.renderer.drawColumns({
-        faces,
-        seriesId: series.id,
-        disc: series.radial ? series.disc() : null,
-      })
-      // A face created by this draw (a region rising off the ground) has not
-      // been told about the selection yet; the region paths kept theirs.
-      if (this.selection.size) this._applySelectionStyles()
-      if (this.hovered?.seriesId === series.id) this._tintFaces(series, this.hovered.markKey)
-    }
-    if (!keep) this._columnDrawn.set(series.id, heights)
-    if (this.hovered?.seriesId === series.id) this._drawLift(series, this.hovered.markKey, heights)
-  }
-
-  /**
-   * How long a column tween runs, in ms: the map's animation speed, or 0 when
-   * the map is not animating, when the reader asked for reduced motion, or when
-   * the faces and the other marks together are past the motion budget, where
-   * rewriting every outline each frame would drop frames.
-   */
-  private _columnMotionMs(series: PixelSeries): number {
-    const speed = this._markAnimationMs()
-    if (speed <= 0) return 0
-    const budget = motionBudget(this._markCount() + series.columnFaceCount())
-    return budget.animate && budget.properties === 'all' ? speed : 0
-  }
-
-  /** The heights a pixel series' columns stand at on screen now. */
-  private _columnHeightsNow(series: PixelSeries): ColumnHeights {
-    const playing = this._columnMotion.get(series.id)
-    if (playing?.motion.running) return playing.motion.current()
-    return this._columnDrawn.get(series.id) ?? series.columnHeights()
-  }
-
-  /**
-   * Grow every pixel series' columns out of the ground on first paint, in a
-   * ripple from the middle of the map: the entrance, in place of the fade the
-   * other layers get. False when there are no columns to grow, or too many
-   * faces to grow them smoothly, in which case the map fades in as usual.
-   *
-   * @param speed The map's animation speed, which scales the ripple: 600ms of
-   *   spread and 450ms per column at the normal 350.
-   */
-  private _growColumns(speed: number): boolean {
-    const bounds = this.geo ? this.viewport.measure(this.geo.collection) : null
-    if (!bounds || !this.renderer) return false
-    const origin: WorldPoint = [
-      (bounds[0][0] + bounds[1][0]) / 2,
-      (bounds[0][1] + bounds[1][1]) / 2,
-    ]
-    const pace = speed / 350
-    let grew = false
-    for (const series of this.renderTargets) {
-      if (!(series instanceof PixelSeries) || !series.columns) continue
-      const budget = motionBudget(this._markCount() + series.columnFaceCount())
-      if (!budget.animate || budget.properties !== 'all') continue
-      const target = series.columnHeights()
-      const centres = series.columnCentres()
-      const ordered = orderFromPoint([...target.keys()], origin, (key) => centres.get(key))
-      const tweens: ColumnTween[] = ordered.map(({ item, order }) => ({
-        key: item,
-        from: null,
-        to: target.get(item)!,
-        delay: order * GROW_SPREAD * pace,
-      }))
-      if (this._playColumns(series, target, tweens, GROW_EACH * pace, 'cubicOut')) grew = true
-    }
-    return grew
-  }
-
-  /** Settle every column motion at its final heights, as an export needs. */
-  private _settleColumns(): void {
-    for (const { motion } of [...this._columnMotion.values()]) motion.settle()
-    this._columnMotion.clear()
-  }
-
-  /** Stop every column motion where it is, as a teardown needs. */
-  private _stopColumns(): void {
-    for (const { motion } of this._columnMotion.values()) motion.stop()
-    this._columnMotion.clear()
-  }
-
-  /** Darken a hovered region's column faces, as its dots are darkened. */
-  private _tintFaces(series: PixelSeries, markKey: string | number): void {
-    const states = this.config.states?.hover
-    if (states?.enabled === false) return
-    const faces = this.renderer?.columnsFor(series.id, markKey) ?? []
-    if (!faces.length) return
-    clearColorCache(this.element)
-    const amount = states?.brightness ?? 0.08
-    withColorScope(this.element, () => {
-      for (const face of faces) {
-        const base = face.getAttribute('data-fill')
-        if (base) face.setAttribute('fill', darken(base, amount))
-        face.classList.add('is-hovered')
-      }
-    })
-  }
-
-  /** `states.hover.lift` as drawn: 0 when hover feedback is off. */
-  private _liftHeight(): number {
-    const states = this.config.states?.hover
-    if (states?.enabled === false) return 0
-    const lift = states?.lift ?? DEFAULT_LIFT
-    return Number.isFinite(lift) && lift > 0 ? lift : 0
-  }
-
-  /**
-   * Raise a hovered or focused region's columns above every other column, or
-   * take the raised copy down when there is nothing to raise.
-   */
-  private _drawLift(series: PixelSeries, markKey: string | number, heights?: ColumnHeights): void {
-    if (!this.renderer || !this.geo) return
-    const lift = series.columns ? this._liftHeight() : 0
-    const feature = lift > 0 ? this.geo.features.find((f) => (f.key || f.index) === markKey) : null
-    if (!feature) {
-      this.renderer.drawColumnLift({ faces: [] })
-      return
-    }
-    const amount = this.config.states?.hover?.brightness ?? 0.08
-    clearColorCache(this.element)
-    const faces: ColumnFaceSpec[] = withColorScope(this.element, () =>
-      series
-        .liftFaces(feature, lift, heights ?? this._columnHeightsNow(series))
-        .map((face) => ({ ...face, fill: darken(face.fill, amount) })),
-    )
-    this.renderer.drawColumnLift({ faces, lift, rise: this._markAnimationMs() > 0 })
   }
 
   private _drawBaseLayers(): void {
@@ -2872,8 +2501,6 @@ class ApexMaps extends BaseChart {
     if (this.legend) {
       this.legend.options = this.config.legend
       this.legend.sizeLabel = this._text.sizeLegend
-      this.legend.heightLabel = this._text.heightLegend
-      this.legend.spikeLabel = this._text.spikeLegend
     }
     if (this.tooltip) this.tooltip.options = this.config.tooltip
   }
@@ -2999,8 +2626,6 @@ class ApexMaps extends BaseChart {
 
   private _drawLegend(): void {
     if (!this.legend) return
-    this._heightKeyLevel = null
-
     const sections: LegendSection[] = []
     const dorling = this._dorlingLegend()
     if (dorling) sections.push(dorling)
@@ -3035,29 +2660,10 @@ class ApexMaps extends BaseChart {
         continue
       }
 
-      if (series instanceof SpikeSeries) {
-        // Reference spikes side by side, as the map draws its own. Radial
-        // spikes show their whole length only where they stand at the limb,
-        // so the key says that is what it measures.
-        const heights = series.heightKey(HEIGHT_KEY_TALLEST).map((e) => ({
-          value: e.value,
-          label: e.label,
-          height: e.radius,
-        }))
-        if (heights.length) {
-          const title = series.legendTitle()
-          sections.push({
-            title: series.direction === 'radial' ? `${title ?? 'Height'}, at the limb` : title,
-            heights,
-            heightShape: {
-              shape: 'spike',
-              tilt: 0,
-              shading: series.config.height?.shading,
-              width: series.width,
-            },
-            seriesIndex: series.index,
-          })
-        }
+      if (isSpike(series)) {
+        // The key of reference spikes comes from the elevation module, with
+        // the key to their colours beside it.
+        sections.push(...(this._elevationRuntime?.legend(series) ?? []))
         if (series.colorScale) {
           sections.push({
             items: series.colorScale.legendItems(),
@@ -3109,28 +2715,10 @@ class ApexMaps extends BaseChart {
           zero: series.scale.zeroPosition(),
           seriesIndex: series.index,
         })
-        // The key to the columns, beside the key to their colours. Drawn at
-        // the zoom level the reader is at, because the columns ride the zoom.
-        if (series instanceof PixelSeries && series.columns) {
-          const level = clusterLevel(this.viewport.camera.k)
-          this._heightKeyLevel = level
-          const heights = series.heightKey(levelScale(level), HEIGHT_KEY_TALLEST)
-          if (heights.length) {
-            // On a globe the dots stand as radial spikes, which show their
-            // whole length only at the limb, and the key says so.
-            sections.push({
-              title: series.radial ? `${series.heightLabel()}, at the limb` : series.heightLabel(),
-              heights,
-              heightShape: series.radial
-                ? { shape: 'spike', tilt: 0, shading: series.heightOptions?.shading, width: 4 }
-                : {
-                    shape: series.shape,
-                    tilt: this.viewport.tilt,
-                    shading: series.heightOptions?.shading,
-                  },
-              seriesIndex: series.index,
-            })
-          }
+        // The key to the columns, beside the key to their colours, from the
+        // elevation module.
+        if (series instanceof PixelSeries && this._elevationRuntime) {
+          sections.push(...this._elevationRuntime.legend(series))
         }
       }
     }
@@ -3176,29 +2764,6 @@ class ApexMaps extends BaseChart {
     // remembering it is a licence obligation that gets breached.
     this._attribution = html('div', { class: 'apexmaps-attribution', text })
     this.plot?.appendChild(this._attribution)
-  }
-
-  /**
-   * The sentence about what a pixel series' columns show: what the height is,
-   * its range, and the three tallest. Only when the columns are drawn, since a
-   * height drawn flat shows nothing to describe.
-   */
-  private _describeHeight(
-    series: PixelSeries,
-  ):
-    | { name: string; domain: [number, number]; tallest: { name: string; value: number }[] }
-    | undefined {
-    if (!series.columns || !this.geo) return undefined
-    const valued = this.geo.features
-      .map((f) => ({ name: Tooltip.defaultTitle(f), value: series.heightFor(f) }))
-      .filter((e): e is { name: string; value: number } => e.value != null && e.value > 0)
-      .sort((a, b) => b.value - a.value)
-    if (!valued.length) return undefined
-    return {
-      name: series.heightLabel(),
-      domain: [valued[valued.length - 1].value, valued[0].value],
-      tallest: valued.slice(0, 3),
-    }
   }
 
   private _setupA11y(): void {
@@ -3255,7 +2820,10 @@ class ApexMaps extends BaseChart {
                     ? Legend.describe(primary.legendItems())
                     : undefined,
                 noDataCount: values.length - withValues.length,
-                height: primary instanceof PixelSeries ? this._describeHeight(primary) : undefined,
+                height:
+                  primary instanceof PixelSeries
+                    ? this._elevationRuntime?.describe(primary)
+                    : undefined,
               })) + dorlingSentence
         : (this.config.a11y.description ?? '')
 
@@ -3305,7 +2873,10 @@ class ApexMaps extends BaseChart {
     if (primary instanceof ChoroplethSeries) {
       // A column of its own when the height shows a measure the colour does
       // not; a height that is the series' value would repeat the column beside it.
-      const height = primary instanceof PixelSeries && primary.heightIsDistinct ? primary : null
+      const height =
+        primary instanceof PixelSeries && primary.elevation?.heightIsDistinct
+          ? primary.elevation
+          : null
       this.a11y.renderTable({
         caption: primary.legendTitle() ?? text.dataTable.caption,
         columns: [
@@ -3667,8 +3238,9 @@ class ApexMaps extends BaseChart {
     const world = this.anchors.get(feature.index)?.world
     // On a globe the spikes lean every way from the region, so there is no
     // one top to rise to, and the tooltip stays on the region.
-    if (!world || !(series instanceof PixelSeries) || !series.columns || series.radial) return world
-    const rise = series.drawnHeightFor(feature) + this._liftHeight()
+    const cols = series instanceof PixelSeries ? series.elevation : null
+    if (!world || !cols?.columns || cols.radial) return world
+    const rise = cols.drawnHeightFor(feature) + (this._elevationRuntime?.liftHeight() ?? 0)
     return rise > 0 ? [world[0], world[1] - rise] : world
   }
 
@@ -3685,10 +3257,9 @@ class ApexMaps extends BaseChart {
       // A spike's tooltip points at its tip, which is where the reader's eye
       // is. Worked out at the zoom now, since the spike keeps its length on
       // screen while the ground under it scales.
-      anchor:
-        series instanceof SpikeSeries
-          ? series.tipOf(mark as never, this.viewport.camera.k || 1)
-          : mark.anchor,
+      anchor: isSpike(series)
+        ? series.tipOf(mark as never, this.viewport.camera.k || 1)
+        : mark.anchor,
       markKey: markKeyOf(mark),
     }
   }
@@ -3799,13 +3370,13 @@ class ApexMaps extends BaseChart {
     const pointer = this.viewport.screenToWorld(point)
 
     let best: {
-      series: BubbleSeries | MarkerSeries | SpikeSeries
+      series: BubbleSeries | MarkerSeries | SpikeSeriesView
       item: number
       cluster: number
       d2: number
     } | null = null
     const consider = (
-      series: BubbleSeries | MarkerSeries | SpikeSeries,
+      series: BubbleSeries | MarkerSeries | SpikeSeriesView,
       item: number,
       cluster: number,
       world: WorldPoint,
@@ -3816,8 +3387,8 @@ class ApexMaps extends BaseChart {
     }
 
     for (const series of this.renderTargets) {
-      if (series instanceof SpikeSeries) {
-        // A spike is a line from its base to its tip, so a pointer beside a
+      if (isSpike(series)) {
+        // A spike is a line from its base to its tip
         // tall spike's middle is near it, however far it is from the base.
         // In paint order with ties to the later, the spike in front.
         for (const s of series.segments(k)) consider(series, s.item, -1, s.from, s.to)
@@ -3839,7 +3410,7 @@ class ApexMaps extends BaseChart {
 
     if (!best) return null
     const { series, item, cluster, d2 } = best as {
-      series: BubbleSeries | MarkerSeries | SpikeSeries
+      series: BubbleSeries | MarkerSeries | SpikeSeriesView
       item: number
       cluster: number
       d2: number
@@ -4953,27 +4524,15 @@ class ApexMaps extends BaseChart {
     // goes on the faces as well, or the reader would see no feedback at all;
     // and they rise, above every other column, which also brings a region
     // hidden behind taller ones into view. Focus arrives here too.
-    if (states?.enabled !== false && mark.series instanceof PixelSeries) {
-      this._tintFaces(mark.series, mark.markKey)
-      if (mark.series.columns) this._drawLift(mark.series, mark.markKey)
-    }
     // A spike is a group of two halves, each with a fill of its own to tint.
-    if (el && states?.enabled !== false && mark.series instanceof SpikeSeries) {
-      clearColorCache(this.element)
-      const amount = states?.brightness ?? 0.08
-      withColorScope(this.element, () => {
-        for (const half of Array.from(el.querySelectorAll('[data-fill]'))) {
-          const base = half.getAttribute('data-fill')
-          if (base) half.setAttribute('fill', darken(base, amount))
-        }
-      })
+    // Both are the elevation module's.
+    if (states?.enabled !== false && (mark.series instanceof PixelSeries || isSpike(mark.series))) {
+      this._elevationRuntime?.hover(mark.series, mark.markKey, el ?? null)
     }
 
     if (this.config.tooltip.enabled !== false && this.tooltip) {
-      const height =
-        mark.series instanceof PixelSeries && mark.feature
-          ? mark.series.heightFor(mark.feature)
-          : undefined
+      const cols = mark.series instanceof PixelSeries ? mark.series.elevation : null
+      const height = cols && mark.feature ? cols.heightFor(mark.feature) : undefined
       const markup = this.config.tooltip.formatter
         ? this.config.tooltip.formatter({
             key: mark.key,
@@ -4995,10 +4554,8 @@ class ApexMaps extends BaseChart {
             // Only when it says something the colour does not: a height that is
             // the series' own value would repeat the line above it.
             height:
-              height !== undefined &&
-              mark.series instanceof PixelSeries &&
-              mark.series.heightIsDistinct
-                ? { label: mark.series.heightLabel(), value: height }
+              height !== undefined && cols?.heightIsDistinct
+                ? { label: cols.heightLabel(), value: height }
                 : undefined,
           })
 
@@ -5037,11 +4594,8 @@ class ApexMaps extends BaseChart {
             const feature = this.geo?.features.find((f) => (f.key || f.index) === markKey)
             if (feature) el.setAttribute('fill', series.fillFor(feature))
           }
-        } else if (series instanceof SpikeSeries) {
-          for (const half of Array.from(el.querySelectorAll('[data-fill]'))) {
-            const base = half.getAttribute('data-fill')
-            if (base) half.setAttribute('fill', base)
-          }
+        } else if (isSpike(series)) {
+          // The halves go back to their own fills in the elevation module, below.
           selectionKey = series.items.find((s) => s.markKey === markKey)?.key ?? selectionKey
         } else {
           const bubble = series as BubbleSeries
@@ -5053,12 +4607,8 @@ class ApexMaps extends BaseChart {
         }
         this._restoreStroke(series, el, selectionKey)
       }
-      for (const face of this.renderer?.columnsFor(seriesId, markKey) ?? []) {
-        const base = face.getAttribute('data-fill')
-        if (base) face.setAttribute('fill', base)
-        face.classList.remove('is-hovered')
-      }
-      this.renderer?.drawColumnLift({ faces: [] })
+      // A column's faces and lift, or a spike's halves.
+      this._elevationRuntime?.unhover(seriesId, markKey, el ?? null)
     }
     this.hovered = null
     this._touchHover = false
@@ -5083,10 +4633,7 @@ class ApexMaps extends BaseChart {
 
     if (series instanceof ChoroplethSeries) {
       scale = series.scale
-    } else if (
-      (series instanceof BubbleSeries || series instanceof SpikeSeries) &&
-      series.colorScale
-    ) {
+    } else if ((series instanceof BubbleSeries || isSpike(series)) && series.colorScale) {
       scale = series.colorScale
       // Bubbles and spikes size by one field and colour by another, and it is
       // the colour field the bar is showing.
@@ -5374,7 +4921,9 @@ class ApexMaps extends BaseChart {
         if (path) path.setAttribute('fill', series.fillFor(feature))
       }
       // Columns carry the fill on their faces, and a muted class lies flat.
-      if (series instanceof PixelSeries) this._drawColumns(series)
+      if (series instanceof PixelSeries) {
+        this._elevationRuntime?.drawColumns(series, this._columnTween)
+      }
     }
   }
 
@@ -5429,15 +4978,13 @@ class ApexMaps extends BaseChart {
       }
       // Radial spikes keep their length on screen while the globe grows, so
       // a zoom changes which far spikes still rise past the limb.
-      if (series instanceof SpikeSeries && series.needsRedraw(zoom)) this._drawSpikes(series)
+      if (isSpike(series) && series.needsRedraw(zoom)) {
+        this._elevationRuntime?.drawSpikes(series)
+      }
     }
     // Columns ride the zoom, so the height key, which says how tall a value
     // stands on screen, is drawn again at each zoom level the reader crosses.
-    if (
-      this._heightKeyLevel !== null &&
-      clusterLevel(zoom) !== this._heightKeyLevel &&
-      this.renderTargets.some((s) => s instanceof PixelSeries && s.columns)
-    ) {
+    if (this._elevationRuntime?.legendStale(zoom)) {
       withColorScope(this.element, () => this._drawLegend())
     }
     // Labels and annotation chips live in screen space, so they must be
@@ -5658,7 +5205,7 @@ class ApexMaps extends BaseChart {
         series instanceof HexbinSeries ||
         // A pixel map's dots are projected points, for the same reason.
         series instanceof PixelSeries ||
-        series instanceof SpikeSeries
+        isSpike(series)
       ) {
         series.reproject(this.viewport)
       }
@@ -5801,6 +5348,29 @@ class ApexMaps extends BaseChart {
       },
       clearScenes: () => this._clearScenes(),
       kit: storyKit,
+    }
+  }
+
+  /**
+   * The map as the elevation module sees it (see `ElevationHost`). Closures
+   * over the map, so the module reaches nothing it is not handed.
+   */
+  private _elevationHost(): ElevationHost {
+    return {
+      element: this.element,
+      viewport: this.viewport,
+      renderer: () => this.renderer,
+      geo: () => this.geo,
+      config: () => this.config,
+      targets: () => this.renderTargets,
+      hovered: () => this.hovered,
+      restyleSelection: () => {
+        if (this.selection.size) this._applySelectionStyles()
+      },
+      markAnimationMs: () => this._markAnimationMs(),
+      markCount: () => this._markCount(),
+      text: () => this._text,
+      kit: elevationKit,
     }
   }
 
@@ -6538,7 +6108,8 @@ class ApexMaps extends BaseChart {
         path.classList.toggle('is-selected', selected)
         path.classList.toggle('is-muted', muting && !selected)
         // A region's columns stand over its dots, so they step back with it.
-        for (const face of this.renderer.columnsFor(series.id, feature.key || feature.index)) {
+        const faces = this._elevationRuntime?.columnsFor(series.id, feature.key || feature.index)
+        for (const face of faces ?? []) {
           face.classList.toggle('is-muted', muting && !selected)
         }
         if (selected && active.enabled !== false) {
@@ -6577,11 +6148,10 @@ class ApexMaps extends BaseChart {
         continue
       }
 
-      if (series instanceof MarkerSeries || series instanceof SpikeSeries) {
-        const find =
-          series instanceof SpikeSeries
-            ? (key: string) => this.renderer?.spikeFor(series.id, key)
-            : (key: string) => this.renderer?.markGroupFor(series.id, key)
+      if (series instanceof MarkerSeries || isSpike(series)) {
+        const find = isSpike(series)
+          ? (key: string) => this._elevationRuntime?.spikeFor(series.id, key)
+          : (key: string) => this.renderer?.markGroupFor(series.id, key)
         for (const item of series.items) {
           const el = find(item.markKey)
           if (!el) continue
@@ -7118,7 +6688,7 @@ class ApexMaps extends BaseChart {
     }
     // The same for columns mid-grow or mid-tween: their outlines are attributes,
     // so the file would keep whatever frame the export landed on.
-    this._settleColumns()
+    this._elevationRuntime?.settle()
     return root
   }
 
@@ -7328,6 +6898,8 @@ class ApexMaps extends BaseChart {
       this._attached.set(name, found.module)
       if (name === 'story') {
         this._storyRuntime = (found.module as StoryModule).attach(this._storyMapHost())
+      } else {
+        this._elevationRuntime = (found.module as ElevationModule).attach(this._elevationHost())
       }
       attached = true
       // Mounted already: the sheet goes in now, else `_mountShell` adds it.
@@ -7492,28 +7064,31 @@ class ApexMaps extends BaseChart {
       .map((series) => ({ ...series, type: series.type ?? config.chart.type ?? 'choropleth' }))
     const allSeries = [...(config.series ?? []), ...sceneSeries] as Series[]
 
-    // A third dimension: marks standing off the map. Configured, not drawn, like
-    // every gate here: a tilt above zero (including `'auto'` resolving to 35
-    // because a pixel series has height), a pixel series with height on a
-    // globe, or spikes asked to stand radially off one. Never on what is in
-    // view, or the watermark would come and go as a globe turns. Spikes
-    // standing up the screen are free anywhere, the globe included: a point
-    // magnitude mark, as a bubble is. A story scene's series count from the
-    // first scene on, as for every other gate, so the tilt is asked of the
-    // configured series and every scene's together.
-    if (this._resolveTilt(meta, allSeries) > 0) use('elevation')
+    // A third dimension: marks standing off the map, which only the elevation
+    // module draws, so only counted while it is there (see `core/premium`).
+    // Configured, not drawn, like every gate here: pixel columns under a tilt
+    // (including `'auto'` resolving to 35 because a pixel series has height),
+    // a pixel series with height on a globe, or spikes asked to stand radially
+    // off one. Never on what is in view, or the watermark would come and go as
+    // a globe turns. A tilted view with nothing standing on it is free, and so
+    // are spikes standing up the screen, anywhere: a point magnitude mark, as
+    // a bubble is. A story scene's series count from the first scene on, as
+    // for every other gate, so the tilt is asked of the configured series and
+    // every scene's together.
     const drawn = this._drawnProjection(meta)
     const globe = isGlobe(typeof drawn === 'string' ? drawn : (drawn?.name ?? ''))
+    const typed = allSeries
+      .filter((series) => !!series && typeof series === 'object')
+      .map((series) => ({ ...series, type: series.type ?? config.chart.type ?? 'choropleth' }))
+    if (
+      this._elevationRuntime?.premium(typed as Series[], this._resolveTilt(meta, allSeries), globe)
+    ) {
+      use('elevation')
+    }
 
     for (const series of allSeries) {
       if (!series || typeof series !== 'object') continue
       const type = series.type ?? config.chart.type ?? 'choropleth'
-      const standsOffGlobe =
-        globe &&
-        series.visible !== false &&
-        ((type === 'pixel' && !!heightOptionsOf(series as never)) ||
-          (type === 'spike' && (series as { direction?: string }).direction === 'radial'))
-      if (standsOffGlobe && !used.includes('elevation')) use('elevation')
       if (type === 'arc' || type === 'line') use('routes')
       // A `cluster` object present at all means clustering is on, so only an
       // explicit `enabled: false` opts out.
@@ -7955,7 +7530,7 @@ class ApexMaps extends BaseChart {
     if (speed <= 0 || !motionBudget(this._markCount()).animate) return
     // A map with columns makes its entrance by growing them, which says what
     // the height is as it arrives; a fade on top would only blur the rise.
-    if (this._growColumns(speed)) return
+    if (this._elevationRuntime?.grow(speed)) return
 
     const play = () => {
       this.element.classList.add('apexmaps--enter')
@@ -8143,7 +7718,8 @@ class ApexMaps extends BaseChart {
     // and every promise a caller holds resolves false. The drivers go with it:
     // every observer, listener and timer they hold. The URL stays as it is.
     this._storyRuntime?.destroy()
-    this._stopColumns()
+    // Before the renderer goes: a motion holds a frame callback that paints it.
+    this._elevationRuntime?.destroy()
     this.camera?.stop()
     // Before `detach`, which stops it too: a glide holds a frame callback that
     // would otherwise redraw a map that no longer exists.
@@ -8503,17 +8079,6 @@ function sameRotation(a: Rotation, b: Rotation): boolean {
   return a.every((angle, i) => Math.abs(angle - b[i]) < 0.01)
 }
 
-/** `padding` with `extra` pixels more on every side. */
-function growPadding(padding: Padding, extra: number): Padding {
-  if (typeof padding === 'number') return padding + extra
-  return {
-    top: (padding.top ?? 0) + extra,
-    right: (padding.right ?? 0) + extra,
-    bottom: (padding.bottom ?? 0) + extra,
-    left: (padding.left ?? 0) + extra,
-  }
-}
-
 /** Squared distance between two points. */
 function distance2(a: WorldPoint, b: WorldPoint): number {
   const dx = a[0] - b[0]
@@ -8529,25 +8094,6 @@ function segmentDistance2(p: WorldPoint, a: WorldPoint, b: WorldPoint): number {
   if (!(length2 > 0)) return distance2(p, a)
   const t = Math.max(0, Math.min(1, ((p[0] - a[0]) * vx + (p[1] - a[1]) * vy) / length2))
   return distance2(p, [a[0] + t * vx, a[1] + t * vy])
-}
-
-/**
- * Two sets of column heights that draw the same, to within a hundredth of a
- * world unit: no tween is worth starting between them. A run in one and not
- * the other differs, unless it is flat.
- */
-function sameHeights(a: ColumnHeights, b: ColumnHeights): boolean {
-  const flat = (h: Float64Array | undefined) => !h || h.every((e) => !(e > 0))
-  for (const [key, to] of b) {
-    const from = a.get(key)
-    if (!from || from.length !== to.length) {
-      if (flat(from) && flat(to)) continue
-      return false
-    }
-    for (let i = 0; i < to.length; i++) if (Math.abs(from[i] - to[i]) > 0.01) return false
-  }
-  for (const [key, from] of a) if (!b.has(key) && !flat(from)) return false
-  return true
 }
 
 // Default-only on purpose. This module is the entry for the IIFE and UMD builds,

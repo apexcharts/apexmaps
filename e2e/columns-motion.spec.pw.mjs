@@ -28,6 +28,8 @@ const pwDir =
 const playwright = createRequire(import.meta.url)(pwDir)
 const BROWSERS = (process.env.BROWSERS || 'chromium').split(',')
 const BUNDLE = path.resolve(here, '../dist/apexmaps.min.js')
+// Columns and spikes are the opt-in elevation module.
+const ELEVATION = path.resolve(here, '../dist/apexmaps.elevation.min.js')
 const WORLD = JSON.parse(
   readFileSync(path.resolve(here, '../geo/world-countries-110m.json'), 'utf8'),
 )
@@ -47,6 +49,8 @@ async function mount(browser, series, chart = {}) {
   const errors = []
   page.on('pageerror', (e) => errors.push(e.message))
   await page.setContent(PAGE)
+  // Before the core here; columns.spec loads it after, so both orders run.
+  await page.addScriptTag({ path: ELEVATION })
   await page.addScriptTag({ path: BUNDLE })
   await page.evaluate(
     async ({ world, data, series, chart }) => {

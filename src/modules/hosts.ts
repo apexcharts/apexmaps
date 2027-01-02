@@ -7,34 +7,44 @@
  * `import type`, so no core code reaches a module bundle through here. Any
  * incompatible change to an interface in this file bumps `MODULE_CONTRACT`
  * in `modules/contract.ts`.
+ *
+ * The elevation module also calls members of the pixel series and the
+ * renderer it is handed, and the core calls members of the spike series and
+ * the column half it gets back. Those members are part of the contract too,
+ * so each is listed here (`ColumnPixels`, `ColumnRenderer`, `SpikeSeriesView`,
+ * `PixelColumnsView`) and both sides are typed against the lists, never
+ * against each other's classes.
  */
 import type { ApexMapsModule } from './contract'
-// Builder 3 repoints this to `../series/kinds`.
-import type { AnySeries } from '../ApexMaps'
+import type { AnySeries } from '../series/kinds'
 import type { Story, StoryHost } from '../story/Story'
 import type { StoryResolution } from '../story/resolve'
 import type {
   ApexMapsEventMap,
   ApexMapsEventName,
   LayoutOption,
+  LegendItem,
+  LonLat,
   MapSource,
+  MarkItem,
+  NormalizedFeature,
   NormalizedGeo,
   Padding,
+  PixelSeriesOptions,
+  PixelShape,
   ResolvedOptions,
   Series,
   SpikeSeriesOptions,
+  WorldPoint,
 } from '../types'
 import type { ResolvedLocale, fillTemplate } from '../core/Locale'
 import type { html, svg, remove } from '../utils/dom'
 import type { Viewport } from '../geo/Viewport'
-import type { SvgRenderer } from '../renderers/SvgRenderer'
-import type { PixelSeries } from '../series/Pixel'
-import type { nominalSpacing, defaultGeoSpacing } from '../series/Pixel'
-// Builder 3 repoints this to `../elevation/Spike`.
-import type { SpikeSeries } from '../series/Spike'
+import type { nominalSpacing, defaultGeoSpacing, GeoSample } from '../series/Pixel'
 import type { LegendSection } from '../components/Legend'
 import type { Tooltip } from '../components/Tooltip'
-import type { createScale, formatNumber } from '../scales/Scale'
+import type { JoinResult } from '../data/Join'
+import type { Scale, createScale, formatNumber } from '../scales/Scale'
 import type { createSizeScale } from '../scales/SizeScale'
 import type {
   mix,
@@ -49,7 +59,15 @@ import type { RowKeys } from '../series/keys'
 import type { rowPositions } from '../series/positions'
 import type { projectVisible } from '../geo/Placement'
 import type { addToTotals, aggregateOf, emptyTotals } from '../geo/Hexbin'
-import type { dotPath, dotTail, nearestCells, rowRatio, latticeFor } from '../geo/PixelGrid'
+import type {
+  dotPath,
+  dotTail,
+  nearestCells,
+  rowRatio,
+  latticeFor,
+  LatticeSpec,
+  PixelLattice,
+} from '../geo/PixelGrid'
 import type { clusterLevel, levelScale } from '../geo/Cluster'
 import type { motionBudget } from '../utils/motion'
 import type { resolveEase } from '../utils/easing'
@@ -206,42 +224,74 @@ export interface ElevationKit {
   featureTitle: typeof Tooltip.defaultTitle
 }
 
-/** The map as the elevation module sees it. */
-export interface ElevationHost {
-  readonly element: HTMLElement
+/**
+ * What the elevation module reads off a pixel series: the lattice, the dots'
+ * places and the colour half. `PixelSeries` implements it.
+ */
+export interface ColumnPixels {
+  readonly kind: 'features'
+  readonly id: string
+  readonly index: number
+  readonly config: PixelSeriesOptions
+  readonly geo: NormalizedGeo
+  readonly grid: 'geo' | 'screen'
+  readonly shape: PixelShape
+  readonly lattice: PixelLattice
+  readonly warnings: string[]
+  readonly mutedClasses: ReadonlySet<number>
+  readonly values: ReadonlyMap<number, number | string | null>
+  readonly scale: Pick<Scale, 'classIndex'>
   readonly viewport: Viewport
-  renderer(): SvgRenderer | null
-  geo(): NormalizedGeo | null
-  /** `this.config` */
-  config(): ResolvedOptions
-  /** `this.renderTargets` */
-  targets(): readonly AnySeries[]
-  /** `this.hovered` */
-  hovered(): { seriesId: string; markKey: string | number } | null
-  /** Restyle the selection after faces or spikes were created. */
-  restyleSelection(): void
-  /** `this._markAnimationMs()` */
-  markAnimationMs(): number
-  /** `this._markCount()` */
-  markCount(): number
-  /** `this._text` (heightLegend, spikeLegend) */
-  text(): ResolvedLocale
-  readonly kit: ElevationKit
+  /** Whether the lattice is laid on the sphere rather than on the map. */
+  readonly spherical: boolean
+  /** The height half this module built for the series, or null. */
+  readonly elevation: PixelColumnsView | null
+  valueFor(feature: NormalizedFeature): number | null
+  fillFor(feature: NormalizedFeature): string
+  datumFor(feature: NormalizedFeature): unknown
+  legendTitle(): string | undefined
+  /** The kept lattice places per region. */
+  geoSample(): GeoSample
+  /** The flat map's lattice on the ground and its pin; run at the opening rotation. */
+  flatLattice(): { lattice: LatticeSpec; anchor: [number, number] } | null
+  /** The globe's lattice, in degrees. */
+  sphereLattice(meridian: number): LatticeSpec
+  centralMeridian(): number
+  /** Run with the sphere turned back to where the map opened. */
+  atOpening<T>(fn: () => T): T
+  /** World units between two dots, at the opening view. */
+  nominal(): number
+  /** Lay the dots out now when they are stale, feeding the column sink. */
+  ensureBuilt(): void
 }
 
-export interface SpikeSeriesArgs {
-  config: SpikeSeriesOptions
-  geo: NormalizedGeo
-  index: number
-  viewport: Viewport
-  palette: readonly string[]
+/**
+ * What the elevation module draws into: the renderer's layers and defs, and
+ * the hooks that keep a module layer in step with it. `SvgRenderer`
+ * implements it.
+ */
+export interface ColumnRenderer {
+  readonly viewport: Viewport
+  readonly uid: number
+  readonly marksLayer: SVGGElement | null
+  readonly symbolLayer: SVGGElement | null
+  readonly defs: SVGDefsElement | null
+  /** The group of one series in a layer, created on first use. */
+  ensureGroup(parent: SVGGElement, seriesId: string, className: string): SVGGElement
+  /** Keep a layer of marks in step with the renderer's lifecycle. */
+  addLayer(layer: RendererLayer): void
 }
 
-/** What the accessibility description says about the columns of a pixel series. */
-export interface A11yHeight {
-  name: string
-  domain: [number, number]
-  tallest: { name: string; value: number }[]
+/** A layer of marks the renderer keeps in step with its own lifecycle. */
+export interface RendererLayer {
+  /** End of `positionSymbols()`: re-place screen-space marks after a camera change. */
+  position?(): void
+  /** From `clearSeries(seriesId)`. */
+  clear?(seriesId: string): void
+  /** From `destroy()`, before the maps are cleared. */
+  destroy?(): void
+  /** Consulted by `markFor` after the core lookups. */
+  markFor?(seriesId: string, key: string | number): SVGElement | undefined
 }
 
 /**
@@ -273,19 +323,92 @@ export interface ColumnSink {
   advise(): string[]
 }
 
-/** The height half of a pixel series. Builder 3 repoints this to `../elevation/PixelColumns`. */
-export type PixelColumns = ColumnSink & Record<string, unknown>
+/** The height half of a pixel series, as the core reads it for tooltips, anchors and the table. */
+export interface PixelColumnsView extends ColumnSink {
+  /** What a region's height shows, in data units; null when it has none. */
+  heightFor(feature: NormalizedFeature): number | null | undefined
+  /** How tall a region's columns are drawn, in world units. */
+  drawnHeightFor(feature: NormalizedFeature): number
+  /** Whether the height says something the colour does not. */
+  readonly heightIsDistinct: boolean
+  /** What the height is called. */
+  heightLabel(): string
+}
 
-/** A layer of marks the renderer keeps in step with its own lifecycle. */
-export interface RendererLayer {
-  /** End of `positionSymbols()`: re-place screen-space marks after a camera change. */
-  position?(): void
-  /** From `clearSeries(seriesId)`. */
-  clear?(seriesId: string): void
-  /** From `destroy()`, before the maps are cleared. */
-  destroy?(): void
-  /** Consulted by `markFor` after the core lookups. */
-  markFor?(seriesId: string, key: string | number): SVGElement | undefined
+/** One row of a spike series, as the core walks it. */
+export interface SpikeItemView extends MarkItem {
+  markKey: string
+  lonLat: LonLat
+  world: WorldPoint | null
+  colorValue: number | null
+}
+
+/** A spike series as the core sees it: a point series it hovers, selects, walks and tabulates. */
+export interface SpikeSeriesView {
+  readonly type: 'spike'
+  readonly kind: 'spikes'
+  readonly config: SpikeSeriesOptions
+  readonly index: number
+  readonly id: string
+  readonly warnings: string[]
+  readonly items: SpikeItemView[]
+  readonly colorScale: Scale | null
+  readonly join: JoinResult | null
+  readonly mutedClasses: Set<number>
+  /** Recompute positions after a projection, size or rotation change. */
+  reproject(viewport?: Viewport): void
+  /** The drawn spikes as world segments from base (or limb) to tip at zoom `k`. */
+  segments(k: number): { item: number; from: WorldPoint; to: WorldPoint }[]
+  /** Where a spike's tooltip points at zoom `k`. */
+  tipOf(item: SpikeItemView, k: number): WorldPoint | undefined
+  /** Whether a zoom changed which far spikes rise past the limb. */
+  needsRedraw(k: number): boolean
+  itemAt(index: number): SpikeItemView | undefined
+  fillFor(item: SpikeItemView): string
+  legendTitle(): string | undefined
+  toggleClass(classIndex: number): boolean
+  legendItems(): LegendItem[]
+  describe(item: SpikeItemView): string
+  advise(): string[]
+}
+
+/** The map as the elevation module sees it. */
+export interface ElevationHost {
+  readonly element: HTMLElement
+  readonly viewport: Viewport
+  renderer(): ColumnRenderer | null
+  geo(): NormalizedGeo | null
+  /** `this.config` */
+  config(): ResolvedOptions
+  /** `this.renderTargets` */
+  targets(): readonly AnySeries[]
+  /** `this.hovered` */
+  hovered(): { seriesId: string; markKey: string | number } | null
+  /** Restyle the selection after faces or spikes were created. */
+  restyleSelection(): void
+  /** `this._markAnimationMs()` */
+  markAnimationMs(): number
+  /** `this._markCount()` */
+  markCount(): number
+  /** `this._text` (heightLegend, spikeLegend) */
+  text(): ResolvedLocale
+  readonly kit: ElevationKit
+}
+
+export interface SpikeSeriesArgs {
+  config: SpikeSeriesOptions
+  geo: NormalizedGeo
+  index: number
+  viewport: Viewport
+  /** The theme's categorical palette, row 1 first. */
+  palette?: readonly string[]
+}
+
+/** What the accessibility description says about the columns of a pixel series. */
+export interface A11yHeight {
+  name: string
+  domain: [number, number]
+  tallest: { name: string; value: number }[]
 }
 
 /** The elevation module as the core sees it, one per map. */
@@ -306,19 +429,19 @@ export interface ElevationRuntime {
 
   // series
   /** The height half of a pixel series, or null when it has no `height`. */
-  pixelColumns(series: PixelSeries): PixelColumns | null
-  spikeSeries(args: SpikeSeriesArgs): SpikeSeries
+  pixelColumns(series: ColumnPixels): PixelColumnsView | null
+  spikeSeries(args: SpikeSeriesArgs): SpikeSeriesView
 
   // drawing
-  drawSpikes(series: SpikeSeries): void
+  drawSpikes(series: SpikeSeriesView): void
   /** Every draw of a pixel series, columns or not. */
-  drawColumns(series: PixelSeries, tween: boolean): void
+  drawColumns(series: ColumnPixels, tween: boolean): void
   /** The entrance: grow every series' columns in a ripple. False when there is nothing to grow. */
   grow(speed: number): boolean
   /** Land every column motion on its final heights (export). */
   settle(): void
   /** Tint a hovered or focused mark's faces and raise its columns; tint a spike's halves. */
-  hover(series: PixelSeries | SpikeSeries, markKey: string | number, el: Element | null): void
+  hover(series: ColumnPixels | SpikeSeriesView, markKey: string | number, el: Element | null): void
   /** Undo `hover` for the mark that was hovered. */
   unhover(seriesId: string, markKey: string | number, el: Element | null): void
   /** `states.hover.lift` as drawn. */
@@ -330,11 +453,11 @@ export interface ElevationRuntime {
 
   // legend and accessibility
   /** The height-key sections for a pixel series with columns or a spike series. */
-  legend(series: PixelSeries | SpikeSeries): LegendSection[]
+  legend(series: ColumnPixels | SpikeSeriesView): LegendSection[]
   /** Whether the zoom crossed a level since the height key was drawn. */
   legendStale(zoom: number): boolean
   /** The a11y sentence about what the columns show. */
-  describe(series: PixelSeries): A11yHeight | undefined
+  describe(series: ColumnPixels): A11yHeight | undefined
 
   /** Stop every column motion where it is (teardown). */
   destroy(): void

@@ -40,8 +40,13 @@ const ADDON_BUDGET = 3 * 1024
  */
 const STORY_BUDGET = 14.5 * 1024
 
-/** Elevation module: measured 0.3 kB gzipped on 2027-01-02 (min.js; a stub that only registers). */
-const ELEVATION_BUDGET = 1 * 1024
+/**
+ * Elevation module: measured 15.1 kB gzipped on 2027-01-02 (min.js; esm and cjs 15.0), with
+ * the column and spike code moved out of the core, which measured 117.4 kB that day (esm and
+ * min.js; cjs 117.5). A page with both modules then loaded 146.3 kB (esm), against 148.2 kB
+ * for the same features in one core bundle before the split.
+ */
+const ELEVATION_BUDGET = 16 * 1024
 
 const BUNDLES = [
   ['apexmaps.min.js', BUDGET],
