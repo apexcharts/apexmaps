@@ -112,3 +112,38 @@ export function readLonLat(value: unknown): [number, number] | null {
 
   return null
 }
+
+/**
+ * Where a point datum is: `lon`/`lat`, `lng`, or a GeoJSON `coordinates` pair.
+ * Shared by the series that bin points (a hexbin, a pixel map's heights), so a
+ * datum one accepts the other does too.
+ */
+export function coordinatesOf(datum: {
+  lon?: unknown
+  lng?: unknown
+  lat?: unknown
+  coordinates?: unknown
+}): [number, number] | null {
+  if (Array.isArray(datum.coordinates) && datum.coordinates.length >= 2) {
+    const [lon, lat] = datum.coordinates as unknown[]
+    if (
+      typeof lon === 'number' &&
+      typeof lat === 'number' &&
+      Number.isFinite(lon) &&
+      Number.isFinite(lat)
+    ) {
+      return [lon, lat]
+    }
+  }
+  const lon = typeof datum.lon === 'number' ? datum.lon : datum.lng
+  const lat = datum.lat
+  if (
+    typeof lon === 'number' &&
+    typeof lat === 'number' &&
+    Number.isFinite(lon) &&
+    Number.isFinite(lat)
+  ) {
+    return [lon, lat]
+  }
+  return null
+}

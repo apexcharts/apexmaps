@@ -9,17 +9,34 @@
  * both, and it puts the pricing decision somewhere a reader can find it.
  *
  * The line is that a map answering a question is free, and a map that becomes an
- * application is licensed. So a choropleth, bubbles or markers on any map, with
+ * application is licensed. So a choropleth, bubbles, spikes or markers on any map, with
  * tooltips, a legend, labels, zoom and pan, scales, export and accessibility, is
  * the free tier and renders clean. Depth of interaction (drilling into a level,
  * linking views, playing time), authoring on top of the map (annotations, routes),
  * summarising points, whether into clusters or a hexagonal lattice, cartography
  * beyond the built-in projections, texture in place of a flat fill (patterns,
- * imagery), and drawing the geography as something other than itself (hex and
- * Dorling layouts) are the licensed tier.
+ * imagery), drawing the geography as something other than itself (hex and
+ * Dorling layouts), and a third dimension (marks standing off the map, as
+ * columns in a tilted view or spikes standing off a globe) are the licensed
+ * tier.
  *
  * `pixelMap` is priced with `gridLayout`: both keep the choropleth's data and
  * replace the way the geography is drawn, which is the line above.
+ *
+ * `elevation` is that third dimension. It is on whenever the options tip the
+ * map back (`geo.view.tilt` above 0, including `'auto'` when a pixel series has
+ * height), stand a pixel series' height off a globe, or stand a spike series
+ * radially off one (`direction: 'radial'`). Pixel columns therefore carry both
+ * `pixelMap` and `elevation`, which to a buyer on one plan is one key. It is
+ * read from the options, never from what is in view, so a globe turning a
+ * spike past the limb cannot bring the watermark and take it away.
+ *
+ * A spike series standing up the screen is free on any map, the globe
+ * included: it is a point magnitude mark, which the line above already gives
+ * away with bubbles, drawn flat on the screen. That is also why `'up'` is the
+ * default everywhere: a radial default would put a watermark
+ * on a free spike map the moment its projection was switched to a globe. The
+ * globe itself stays free, as does any flat map seen from straight above.
  *
  * `tiles` is priced with imagery. Raster tiles under the map are what turns a
  * map into a street-level application, read against the streets past a zoom
@@ -65,6 +82,7 @@ export const PREMIUM_FEATURES = [
   'clustering',
   'customProjection',
   'drilldown',
+  'elevation',
   'gridLayout',
   'hexbin',
   'imageFill',

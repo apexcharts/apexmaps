@@ -281,6 +281,84 @@ export interface SizeOptions {
   domain?: [number, number]
 }
 
+/**
+ * Height as a visual channel: a value drawn as how tall a mark stands.
+ *
+ * The same shape as {@link SizeOptions}, so `field`, `scale`, `domain` and
+ * `range` mean what they mean on bubbles. Colour stays the primary encoding:
+ * height is read against neighbouring marks whose bases a tall mark in front
+ * can hide, so it is best kept to the measure the colour already shows.
+ */
+export interface HeightOptions {
+  /** Field or accessor supplying the height. Defaults to the series' value. */
+  field?: string | ((datum: unknown) => number | null | undefined)
+  /**
+   * `'linear'` by default. A column is read by its length, not its area, so the
+   * square root that is right for a bubble understates every difference here.
+   */
+  scale?: SizeScaleType
+  /**
+   * Default `[0, largest value]`. Zero is the ground, so a column's height
+   * starts from nothing rather than from the smallest value, and a negative
+   * value has nowhere to stand and is drawn flat.
+   */
+  domain?: [number, number]
+  /**
+   * `[shortest, tallest]` drawn height in screen pixels at the zoom the map
+   * opened at. Heights ride the zoom like the ground they stand on.
+   *
+   * Defaults to `[0, auto]`, where auto is eight rows of the lattice as seen on
+   * screen, at least 24px and at most 15% of the plot's shorter side. Eight rows
+   * is where tall columns in front start to hide a noticeable share of the
+   * columns behind them.
+   *
+   * The tallest is held to half the plot's height, with a warning past it, so
+   * the room kept above the ground for the columns always leaves the ground
+   * some of the plot to be drawn in. On a globe, where each dot stands as a
+   * radial spike, it is held to 30% of the plot's shorter side instead: the
+   * most room the fit can leave round the disc and still keep a globe.
+   */
+  range?: [number, number]
+  /** What the height is called in the tooltip and the accessible description. */
+  name?: string
+  /**
+   * How much darker the sides of a mark are than its top, 0 to 1. Default 0.3;
+   * 0 draws the sides in the top's colour. The top always keeps the exact class
+   * colour, so it matches the legend. On a dark class the sides are lightened
+   * by the same amount instead, since darkening a dark colour shows nothing.
+   */
+  shading?: number
+}
+
+/** Height on a pixel series: each dot stands up as a column. */
+export interface PixelHeightOptions extends HeightOptions {
+  /**
+   * What one column stands for. `'region'` (the default) gives every dot of a
+   * region the region's value, which suits rates and averages. `'dot'` shares
+   * the region's value evenly between its dots, so the volume of a region's
+   * block is its value, which is the honest choice for totals: with
+   * `'region'`, a large region's block grows with its area as well as its value.
+   * Ignored when `data` is given.
+   */
+  per?: 'region' | 'dot'
+  /**
+   * Points binned onto the lattice, so each dot stands at what fell on it
+   * rather than at its region's value: cities or gridded population rise as
+   * peaks out of their region instead of as one plateau per region.
+   *
+   * The same datum a hexbin takes: a position (`lon`/`lat`, `lng` or
+   * `coordinates`) and, for every aggregate but `'count'`, a number read from
+   * `field` (default `value`). A point goes to the nearest dot within a step
+   * of it, so a coastal city still lands on the shore; one with no dot that
+   * near is left out, and debug mode counts them. The region's colour still
+   * comes from the series' own data. Hover and the tooltip report the region:
+   * its points combined the same way.
+   */
+  data?: readonly HexbinDatum[]
+  /** How the points on one dot combine. Default `'sum'`; the same choices as a hexbin. */
+  aggregate?: HexbinAggregate
+}
+
 export interface LegendItem {
   color: string
   label: string
@@ -629,6 +707,20 @@ export interface PixelSeriesOptions extends RegionSeriesOptions {
    * anywhere else.
    */
   equalArea?: boolean
+  /**
+   * Stand each dot up as a column whose height shows a value. `true` shows the
+   * series' own value, so colour and height agree; an object says which field,
+   * how it scales and how tall the tallest column is.
+   *
+   * Columns need a view from the side, so a flat map with height tips back by
+   * `geo.view.tilt` (35 degrees unless set). Each column answers the pointer as
+   * its region, so a tall column in front of another region names itself, not
+   * the region hidden behind it. On a `'screen'` grid the dots are drawn flat.
+   *
+   * Licensed feature, as a third dimension (`elevation`) on top of the pixel
+   * map itself: works without a key for evaluation, with a watermark.
+   */
+  height?: PixelHeightOptions | boolean
 }
 
 /** A bubble datum: either an explicit position, or a join key resolved to a centroid. */
@@ -659,6 +751,73 @@ export interface BubbleSeriesOptions extends SeriesCommon {
    * Turning it off is almost always a mistake.
    */
   sortBySize?: boolean
+}
+
+/**
+ * Height on a spike series: how long each spike stands. The same options as a
+ * pixel map's height, with a default range sized for a point mark.
+ */
+export interface SpikeHeightOptions extends HeightOptions {
+  /**
+   * `[shortest, tallest]` spike length in screen pixels. Spikes are point marks
+   * and keep their length as the reader zooms, as a bubble keeps its size.
+   *
+   * Defaults to `[0, auto]`: 15% of the plot's shorter side for spikes standing
+   * up the screen, and 35% of the globe's radius for radial spikes, which is
+   * as far as a spike at the limb can stand before it reads as a line.
+   *
+   * The tallest is held, with a warning past it: standing up, to half the
+   * plot's height, as a column is; radially, to 30% of the plot's shorter
+   * side, which is the most room the fit can leave round the globe for the
+   * spikes at its limb before the globe itself shrinks to nothing.
+   */
+  range?: [number, number]
+}
+
+/**
+ * A spike series: a thin upright triangle on each point, whose length shows a
+ * value. Placed as a bubble is, by `lon`/`lat` or by a join to a region's
+ * centroid, and painted back to front so a tall spike in front covers the ones
+ * behind it, as it would in the world.
+ *
+ * Length is read more exactly than a bubble's area, and a spike's footprint is
+ * a few pixels wide however large its value, so dense points stay legible where
+ * bubbles would pile up. The height scale is linear by default for that reason.
+ *
+ * Free on any map, including a globe. `direction: 'radial'` on a globe, where
+ * spikes stand off the sphere, is a licensed feature (`elevation`).
+ */
+export interface SpikeSeriesOptions extends SeriesCommon {
+  type: 'spike'
+  /** A position, or a join key resolved to a region's centroid, exactly as on a bubble. */
+  data?: readonly BubbleDatum[]
+  /** Join to geometry centroids when the data has no coordinates. */
+  joinBy?: JoinSpec
+  fuzzyJoin?: boolean
+  /** How values become lengths. `field`, `scale`, `domain` and `range` as on a bubble's size. */
+  height?: SpikeHeightOptions
+  /**
+   * Width of a spike's base in screen pixels. Default 7 for spikes standing up
+   * the screen and 6 for radial ones, which stand closer together at the limb.
+   */
+  width?: number
+  /** A single fill, or a scale to colour spikes by a second variable. */
+  color?: string
+  colorScale?: ScaleOptions
+  /** Field or accessor for the colour value, when `colorScale` is set. */
+  colorField?: string | ((datum: unknown) => number | null | undefined)
+  /**
+   * `'up'` (the default) stands every spike straight up the screen from its
+   * base, on any map, which is the direction lengths can be compared in.
+   *
+   * `'radial'` stands each spike out from the centre of an orthographic globe,
+   * so spikes near the limb rise past it into the sky, including spikes whose
+   * base has turned out of sight. A spike near the centre of the disc points
+   * at the reader and shows little of its length, so radial spikes are a way
+   * to present a globe rather than to read values off it. On any other
+   * projection it falls back to `'up'`, with a warning.
+   */
+  direction?: 'up' | 'radial'
 }
 
 /**
@@ -960,6 +1119,7 @@ export type Series =
   | LineSeriesOptions
   | HexbinSeriesOptions
   | PixelSeriesOptions
+  | SpikeSeriesOptions
 
 export type SeriesType = NonNullable<Series['type']>
 
@@ -1159,6 +1319,22 @@ export interface GeoOptions {
      */
     fit?: 'data' | 'world' | 'none' | BBox4
     padding?: Padding
+    /**
+     * Degrees the flat map is tipped back, from 0 (looking straight down) to
+     * 60. `'auto'`, the default, is 35 when a pixel series has `height`, and 0
+     * otherwise. One fixed view: north stays up, there is no perspective, and
+     * the reader cannot drag it to another angle.
+     *
+     * Everything on the map shares the tilted ground (outlines, labels,
+     * bubbles, annotations), and the map is fitted so the tilted ground and the
+     * tallest column fit the plot together. Not available on a globe, where
+     * height stands off the sphere instead, or with `tiles`, whose images
+     * cannot be tipped back; both draw untilted and debug mode says why.
+     *
+     * Licensed feature (`elevation`): a tilt above 0 works without a key for
+     * evaluation, with a watermark.
+     */
+    tilt?: number | 'auto'
   }
   graticule?: { show?: boolean; step?: number; color?: string; width?: number }
   sphere?: { show?: boolean; fill?: string; stroke?: string; width?: number }
@@ -1283,6 +1459,12 @@ export interface TooltipContext {
   datum: unknown
   properties?: Record<string, unknown>
   series: Series
+  /**
+   * What the mark's height shows, in data units, when its series has `height`:
+   * the region's value, or its share per dot with `per: 'dot'`. Null for a mark
+   * with no height to show, and absent on series that have no height.
+   */
+  height?: number | null
 }
 
 export interface TooltipOptions {
@@ -1362,6 +1544,17 @@ export interface StatesOptions {
     brightness?: number
     stroke?: string
     strokeWidth?: number
+    /**
+     * How far a hovered or keyboard-focused region's columns rise on a pixel
+     * map with height, in pixels at the zoom the map opened at. Default 6; 0
+     * turns it off.
+     *
+     * The raised block is drawn above every other column, so it also shows a
+     * region that taller columns in front of it were hiding. It is a copy the
+     * pointer passes through: the columns underneath still answer it, so the
+     * hover never jumps to whatever the raised block now covers.
+     */
+    lift?: number
   }
   active?: { enabled?: boolean; stroke?: string; strokeWidth?: number }
   muted?: { opacity?: number }
@@ -1548,6 +1741,17 @@ export interface LocaleOptions {
     /** `{name}`, the tooltip row and the table column when nothing names the size. Default `'Size'`. */
     size?: string
   }
+  /**
+   * Accessible name of the column height key a pixel map with height adds to
+   * the legend. `{heights}` is the list of heights it shows. Default
+   * `'Column heights: {heights}'`.
+   */
+  heightLegend?: string
+  /**
+   * Accessible name of the key a spike series adds to the legend. `{heights}`
+   * is the list of values it shows. Default `'Spike heights: {heights}'`.
+   */
+  spikeLegend?: string
   /** Announced to screen readers after a drill down or up. */
   drilldown?: {
     /**

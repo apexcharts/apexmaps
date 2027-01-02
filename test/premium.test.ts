@@ -118,6 +118,8 @@ const ACTIVATES: Partial<Record<PremiumFeature, Record<string, unknown>>> = {
       },
     ],
   },
+  // A tilt on a plain choropleth: the third dimension is the view, not the series.
+  elevation: { geo: { map: BOX, view: { tilt: 20 } } },
   linkGroup: { link: { group: 'group-1' } },
   patternFill: {
     series: [
@@ -154,6 +156,7 @@ const TURNS_OFF: Partial<Record<PremiumFeature, Record<string, unknown>>> = {
   clustering: { series: BASE.series },
   customProjection: { geo: { projection: 'mercator' } },
   drilldown: { series: BASE.series },
+  elevation: { geo: { view: { tilt: 0 } } },
   gridLayout: { geo: { map: BOX } },
   hexbin: { series: BASE.series },
   imageFill: { series: BASE.series },
@@ -371,6 +374,155 @@ describe('premium gating', () => {
       map.destroy()
       free.destroy()
       other.remove()
+    })
+  })
+
+  /** The features the config put into use, as recorded after a render. */
+  async function used(options: Record<string, unknown>) {
+    const map = new ApexMaps(el, { ...BASE, ...options } as never)
+    await map.render()
+    const features = [...(map as unknown as { _premiumUsed: Set<string> })._premiumUsed].sort()
+    map.destroy()
+    return features
+  }
+
+  describe('elevation', () => {
+    const PIXEL = { type: 'pixel', data: [{ key: 'AAA', value: 1 }] }
+
+    it('puts pixel columns under both pixelMap and elevation', async () => {
+      expect(await used({ series: [{ ...PIXEL, height: true }] })).toEqual([
+        'elevation',
+        'pixelMap',
+      ])
+    })
+
+    it('counts the automatic tilt, which height alone resolves to 35 degrees', async () => {
+      const map = new ApexMaps(el, { ...BASE, series: [{ ...PIXEL, height: true }] } as never)
+      await map.render()
+      expect(map.viewport.tilt).toBe(35)
+      map.destroy()
+    })
+
+    it('leaves a flat pixel map under pixelMap alone', async () => {
+      expect(await used({ series: [PIXEL] })).toEqual(['pixelMap'])
+    })
+
+    it('drops elevation with the height, and keeps pixelMap', async () => {
+      const map = new ApexMaps(el, { ...BASE, series: [{ ...PIXEL, height: true }] } as never)
+      await map.render()
+      await map.updateOptions({ series: [PIXEL] } as never)
+      const features = [...(map as unknown as { _premiumUsed: Set<string> })._premiumUsed]
+      expect(features).toEqual(['pixelMap'])
+      map.destroy()
+    })
+
+    it('drops both when the pixel series goes', async () => {
+      const map = new ApexMaps(el, { ...BASE, series: [{ ...PIXEL, height: true }] } as never)
+      await map.render()
+      expect(el.querySelector(WATERMARK)).not.toBeNull()
+      await map.updateOptions({ series: BASE.series } as never)
+      expect(el.querySelector(WATERMARK)).toBeNull()
+      map.destroy()
+    })
+
+    it('gates height on a globe, where it stands off the sphere', async () => {
+      expect(
+        await used({
+          geo: { map: BOX, projection: 'orthographic' },
+          series: [{ ...PIXEL, height: true }],
+        }),
+      ).toEqual(['elevation', 'pixelMap'])
+    })
+
+    it('leaves the globe itself free, and refuses a tilt on it without gating', async () => {
+      expect(
+        await watermarked({ geo: { map: BOX, projection: 'orthographic', view: { tilt: 30 } } }),
+      ).toBe(false)
+    })
+
+    it('does not gate a tilt the tiles refuse', async () => {
+      expect(
+        await used({
+          geo: {
+            map: BOX,
+            projection: 'webMercator',
+            view: { tilt: 30 },
+            tiles: { url: 'https://t.test/{z}/{x}/{y}.png' },
+          },
+        }),
+      ).toEqual(['tiles'])
+    })
+
+    it('records elevation when updateSeries switches height on', async () => {
+      // updateSeries tilts the map and stands the columns up, so the gates it
+      // records have to be read again from the new series too.
+      const map = new ApexMaps(el, { ...BASE, series: [PIXEL] } as never)
+      await map.render()
+      map.updateSeries([{ ...PIXEL, height: true }] as never)
+      expect(map.viewport.tilt).toBe(35)
+      const features = [...(map as unknown as { _premiumUsed: Set<string> })._premiumUsed]
+      expect(features.sort()).toEqual(['elevation', 'pixelMap'])
+      map.destroy()
+    })
+
+    it('watermarks a free map that updateSeries turns into a pixel map, and clears it again', async () => {
+      const map = new ApexMaps(el, { ...BASE } as never)
+      await map.render()
+      expect(el.querySelector(WATERMARK)).toBeNull()
+      map.updateSeries([{ ...PIXEL, height: true }] as never)
+      expect(el.querySelector(WATERMARK)).not.toBeNull()
+      map.updateSeries(BASE.series as never)
+      expect(el.querySelector(WATERMARK)).toBeNull()
+      map.destroy()
+    })
+
+    describe('spikes', () => {
+      const SPIKE = { type: 'spike', data: [{ lon: 5, lat: 5, value: 3 }] }
+      const GLOBE = { map: BOX, projection: 'orthographic' }
+
+      it('leaves spikes standing up free, on a flat map and on a globe', async () => {
+        expect(await used({ series: [SPIKE] })).toEqual([])
+        expect(await used({ geo: GLOBE, series: [SPIKE] })).toEqual([])
+        expect(await used({ geo: GLOBE, series: [{ ...SPIKE, direction: 'up' }] })).toEqual([])
+      })
+
+      it('gates radial spikes on a globe, where they stand off the sphere', async () => {
+        expect(await used({ geo: GLOBE, series: [{ ...SPIKE, direction: 'radial' }] })).toEqual([
+          'elevation',
+        ])
+      })
+
+      it('does not gate radial spikes that fall back to standing up off a globe', async () => {
+        expect(await used({ series: [{ ...SPIKE, direction: 'radial' }] })).toEqual([])
+      })
+
+      it('does not gate a hidden radial series', async () => {
+        expect(
+          await used({ geo: GLOBE, series: [{ ...SPIKE, direction: 'radial', visible: false }] }),
+        ).toEqual([])
+      })
+
+      it('clears the watermark when radial spikes are turned back up', async () => {
+        const map = new ApexMaps(el, {
+          ...BASE,
+          geo: GLOBE,
+          series: [{ ...SPIKE, direction: 'radial' }],
+        } as never)
+        await map.render()
+        expect(el.querySelector(WATERMARK)).not.toBeNull()
+        await map.updateOptions({ series: [{ ...SPIKE, direction: 'up' }] } as never)
+        expect(el.querySelector(WATERMARK)).toBeNull()
+        map.destroy()
+      })
+    })
+
+    it('does not gate height on a hidden series or on a screen grid', async () => {
+      expect(await used({ series: [{ ...PIXEL, height: true, visible: false }] })).toEqual([
+        'pixelMap',
+      ])
+      expect(await used({ series: [{ ...PIXEL, height: true, grid: 'screen' }] })).toEqual([
+        'pixelMap',
+      ])
     })
   })
 

@@ -73,6 +73,30 @@ export interface BinOptions {
 
 export type BinAggregate = 'count' | 'sum' | 'mean' | 'min' | 'max'
 
+/** The running totals an aggregate is worked out from. */
+export type BinTotals = Pick<HexBin, 'count' | 'sum' | 'min' | 'max' | 'values'>
+
+/** Empty totals, for a bin about to receive its first point. */
+export function emptyTotals(): BinTotals {
+  return {
+    count: 0,
+    sum: 0,
+    min: Number.POSITIVE_INFINITY,
+    max: Number.NEGATIVE_INFINITY,
+    values: 0,
+  }
+}
+
+/** Add one point to a bin's totals. A point with no finite value still counts. */
+export function addToTotals(totals: BinTotals, value: number | null | undefined): void {
+  totals.count++
+  if (value == null || !Number.isFinite(value)) return
+  totals.sum += value
+  totals.values++
+  if (value < totals.min) totals.min = value
+  if (value > totals.max) totals.max = value
+}
+
 /**
  * Round fractional axial coordinates to the cell that contains the point.
  *
@@ -176,25 +200,14 @@ export function binPoints(points: readonly BinInput[], options: BinOptions): Hex
         r,
         world: centreOf(q, r, worldRadius, orientation),
         members: [],
-        count: 0,
-        sum: 0,
-        min: Number.POSITIVE_INFINITY,
-        max: Number.NEGATIVE_INFINITY,
-        values: 0,
+        ...emptyTotals(),
       }
       bins.set(id, bin)
       order.push(bin)
     }
 
     bin.members.push(point.index)
-    bin.count++
-    const value = point.value
-    if (value != null && Number.isFinite(value)) {
-      bin.sum += value
-      bin.values++
-      if (value < bin.min) bin.min = value
-      if (value > bin.max) bin.max = value
-    }
+    addToTotals(bin, point.value)
   }
 
   return order
@@ -207,8 +220,11 @@ export function binPoints(points: readonly BinInput[], options: BinOptions): Hex
  * treats the bin as having no data instead of as having a real value of zero.
  * `'count'` always answers, which is why it is the default: a hexbin over points
  * that carry no value at all is still a perfectly good density map.
+ *
+ * Takes only the running totals, so anything that bins points the same way (a
+ * pixel map's heights, binned onto its dots) combines them the same way.
  */
-export function aggregateOf(bin: HexBin, aggregate: BinAggregate): number | null {
+export function aggregateOf(bin: BinTotals, aggregate: BinAggregate): number | null {
   if (aggregate === 'count') return bin.count
   if (!bin.values) return null
   switch (aggregate) {

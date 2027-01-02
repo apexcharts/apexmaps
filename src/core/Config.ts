@@ -256,6 +256,11 @@ export function seriesDefaults(type: SeriesType): Record<string, unknown> {
       return { ...base, stroke: undefined, opacity: 0.9 }
     case 'marker':
       return { ...base, stroke: { color: '#ffffff', width: 1.5 }, opacity: 0.9 }
+    case 'spike':
+      // No outline: a spike is a few pixels wide, and a white edge on each side
+      // would leave almost no colour between them. Nearly opaque, because the
+      // lit and shaded halves are what make it read as standing up.
+      return { ...base, stroke: undefined, opacity: 0.9 }
     default:
       return { ...base, stroke: { color: '#ffffff', width: 0.5, opacity: 1 }, opacity: 1 }
   }

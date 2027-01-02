@@ -52,7 +52,7 @@ import type {
   WorldPoint,
 } from '../types'
 import type { BinSpec } from '../renderers/SvgRenderer'
-import { readNumber, readText } from './accessors'
+import { coordinatesOf, readNumber, readText } from './accessors'
 
 /** Cells this big read as a texture at country scale without becoming a blob. */
 const DEFAULT_RADIUS = 14
@@ -316,23 +316,4 @@ export class HexbinSeries {
     })
     return out
   }
-}
-
-/** `lon`/`lat`, `lng`, or a GeoJSON `coordinates` pair. */
-function coordinatesOf(datum: HexbinDatum): LonLat | null {
-  if (Array.isArray(datum.coordinates) && datum.coordinates.length >= 2) {
-    const [lon, lat] = datum.coordinates
-    if (Number.isFinite(lon) && Number.isFinite(lat)) return [lon, lat]
-  }
-  const lon = typeof datum.lon === 'number' ? datum.lon : datum.lng
-  const lat = datum.lat
-  if (
-    typeof lon === 'number' &&
-    typeof lat === 'number' &&
-    Number.isFinite(lon) &&
-    Number.isFinite(lat)
-  ) {
-    return [lon, lat]
-  }
-  return null
 }

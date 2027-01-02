@@ -23,6 +23,8 @@ export const DEFAULT_LOCALE: ResolvedLocale = {
   dataTable: { caption: 'Map data', area: 'Area', item: 'Item', value: 'Value' },
   noData: 'No data',
   sizeLegend: 'Circle sizes: {sizes}',
+  heightLegend: 'Column heights: {heights}',
+  spikeLegend: 'Spike heights: {heights}',
   dorling: {
     description:
       'Regions are drawn as circles sized by {name}, placed near their region but not on it.',

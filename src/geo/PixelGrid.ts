@@ -530,30 +530,143 @@ export interface DotTail {
   d: string
 }
 
-/** The part of a dot's path that does not depend on where it is. */
-export function dotTail(shape: PixelShape, half: number, precision: number): DotTail {
+/**
+ * The part of a dot's path that does not depend on where it is.
+ *
+ * @param squash How much the dot is shortened vertically: the cosine of the
+ *   map's tilt, so a dot lies flat on the tilted ground (a circle becomes an
+ *   ellipse) rather than facing the reader. 1 on an untilted map.
+ */
+export function dotTail(shape: PixelShape, half: number, precision: number, squash = 1): DotTail {
   const h = round(half, precision)
   const s = round(half * 2, precision)
+  const hy = round(half * squash, precision)
+  const sy = round(half * 2 * squash, precision)
   switch (shape) {
     case 'square':
-      return { dx: -half, dy: -half, d: `h${s}v${s}h${-s}z` }
+      return { dx: -half, dy: -half * squash, d: `h${s}v${sy}h${-s}z` }
     case 'diamond':
-      return { dx: 0, dy: -half, d: `l${h},${h}l${-h},${h}l${-h},${-h}z` }
+      return { dx: 0, dy: -half * squash, d: `l${h},${hy}l${-h},${hy}l${-h},${-hy}z` }
     case 'hexagon': {
       // Pointy-topped, `half` from the centre to a flat side, which is the
       // orientation and the size that tile on a staggered lattice at 100%.
       const r = half / SQRT3_2
-      const rh = round(r / 2, precision)
-      const rf = round(r, precision)
+      const rh = round((r / 2) * squash, precision)
+      const rf = round(r * squash, precision)
       return {
         dx: 0,
-        dy: -r,
+        dy: -r * squash,
         d: `l${h},${rh}v${rf}l${-h},${rh}l${-h},${-rh}v${-rf}z`,
       }
     }
     case 'circle':
     default:
-      return { dx: -half, dy: 0, d: `a${h},${h} 0 1,0 ${s},0a${h},${h} 0 1,0 ${-s},0z` }
+      return { dx: -half, dy: 0, d: `a${h},${hy} 0 1,0 ${s},0a${h},${hy} 0 1,0 ${-s},0z` }
+  }
+}
+
+/**
+ * A side face of a column, named by where it faces. A square or a circle shows
+ * one face towards the reader (`front`); a pointy-topped hexagon or a diamond
+ * shows two slanted ones, the lit one on the left and the shaded one on the
+ * right.
+ */
+export type PrismFace = 'front' | 'left' | 'right'
+
+export interface PrismFaces {
+  /** The dot, lifted to the top of the column. */
+  top: DotTail
+  /** The faces below the top that a tilted view shows, in painting order. */
+  sides: { face: PrismFace; tail: DotTail }[]
+}
+
+/**
+ * One column of a pixel map, as path tails relative to the centre of its base
+ * on the tilted ground, in the same form `dotTail` returns.
+ *
+ * The view is a tilt about the screen's horizontal axis and nothing else, so
+ * the lattice's rows stay level and north stays up. A face shows only if it
+ * faces the reader, which under that view means facing south: east and west
+ * faces are seen edge on and are never drawn. That is why a square shows a top
+ * and one front face and reads as a flat bar, while a hexagon and a diamond
+ * show two lower faces and read as solid.
+ *
+ * `height` is the drawn height in world units, straight up the screen. It is
+ * not shortened by the tilt: the option that sets it is the drawn length, so
+ * changing the tilt never rescales the data. At zero the column is its top
+ * alone, which is the flat dot.
+ *
+ * @param cosT Cosine of the tilt, which shortens the cap into an ellipse or a
+ *   flattened polygon lying on the ground.
+ */
+export function prismFaces(
+  shape: PixelShape,
+  half: number,
+  height: number,
+  cosT: number,
+  precision: number,
+): PrismFaces {
+  const e = Math.max(0, height)
+  const lift = (tail: DotTail): DotTail => ({ dx: tail.dx, dy: tail.dy - e, d: tail.d })
+  const top = lift(dotTail(shape, half, precision, cosT))
+  if (!(e > 0)) return { top, sides: [] }
+
+  const h = round(half, precision)
+  const s = round(half * 2, precision)
+  const v = round(e, precision)
+  const hy = half * cosT
+  switch (shape) {
+    case 'square':
+      return {
+        top,
+        sides: [{ face: 'front', tail: { dx: -half, dy: hy - e, d: `h${s}v${v}h${-s}z` } }],
+      }
+    case 'diamond': {
+      const y = round(hy, precision)
+      return {
+        top,
+        sides: [
+          // Left corner down to the bottom corner, then down the column and back.
+          { face: 'left', tail: { dx: -half, dy: -e, d: `l${h},${y}v${v}l${-h},${-y}z` } },
+          // Bottom corner up to the right corner.
+          { face: 'right', tail: { dx: 0, dy: hy - e, d: `l${h},${-y}v${v}l${-h},${y}z` } },
+        ],
+      }
+    }
+    case 'hexagon': {
+      const r = half / SQRT3_2
+      const rh = (r / 2) * cosT
+      const y = round(rh, precision)
+      return {
+        top,
+        sides: [
+          // Lower-left vertex to the bottom vertex.
+          { face: 'left', tail: { dx: -half, dy: rh - e, d: `l${h},${y}v${v}l${-h},${-y}z` } },
+          // Bottom vertex to the lower-right vertex.
+          { face: 'right', tail: { dx: 0, dy: r * cosT - e, d: `l${h},${-y}v${v}l${-h},${y}z` } },
+        ],
+      }
+    }
+    case 'circle':
+    default: {
+      // The band between the lower half of the base ellipse and the lower half
+      // of the top's: down the left edge, along the base, up the right edge and
+      // back along the top.
+      const y = round(hy, precision)
+      return {
+        top,
+        sides: [
+          {
+            face: 'front',
+            tail: {
+              dx: -half,
+              dy: -e,
+              d: `v${v}a${h},${y} 0 0,0 ${s},0v${-v}a${h},${y} 0 0,1 ${-s},0z`,
+            },
+          },
+        ],
+      }
+    }
   }
 }
 

@@ -20,12 +20,12 @@
  * @module series/Bubble
  */
 
-import { resolveJoin } from '../data/Join'
 import { createScale, Scale } from '../scales/Scale'
 import { createSizeScale, SizeScale } from '../scales/SizeScale'
 import type { JoinResult } from '../data/Join'
 import type { Viewport } from '../geo/Viewport'
-import { projectVisible, regionAnchor } from '../geo/Placement'
+import { projectVisible } from '../geo/Placement'
+import { rowPositions } from './positions'
 import type {
   BubbleDatum,
   BubbleSeriesOptions,
@@ -100,40 +100,18 @@ export class BubbleSeries {
     this.palette = palette
 
     const rows = (config.data ?? []) as readonly BubbleDatum[]
-    const needsJoin = rows.some((d) => !hasCoordinates(d))
-
-    // Only pay for a join when some datum actually lacks coordinates.
-    if (needsJoin && rows.length) {
-      this.join = resolveJoin({
-        features: geo.features,
-        data: rows,
-        joinBy: config.joinBy,
-        geoKeyField: geo.keyField,
-        fuzzy: !!config.fuzzyJoin,
-      })
-    }
-
-    const centroidByDatum = new Map<unknown, { lonLat: LonLat; world: WorldPoint | null }>()
-    if (this.join) {
-      for (const feature of geo.features) {
-        const datum = this.join.byFeatureIndex.get(feature.index)
-        if (datum == null) continue
-        // Anchor in lon/lat, so the bubble survives a projection change, and on
-        // the region's largest part, so it sits where the region's label does.
-        const lonLat = regionAnchor(feature.geometry)
-        // A region the projection cannot place at all has no position. One that
-        // is only behind a globe right now keeps its lon/lat, so the bubble
-        // appears once the region turns into view instead of never.
-        if (!viewport.project(lonLat)) continue
-        centroidByDatum.set(datum, { lonLat, world: projectVisible(viewport, lonLat) })
-      }
-    }
+    const placed = rowPositions({
+      rows,
+      geo,
+      viewport,
+      joinBy: config.joinBy,
+      fuzzyJoin: config.fuzzyJoin,
+    })
+    this.join = placed.join
 
     const valueField = config.size?.field ?? config.valueField ?? 'value'
     const values: (number | null)[] = []
     const colorValues: (number | null)[] = []
-    let missingPosition = 0
-
     const resolved: BubbleItem[] = []
     // See `series/keys`: a shared name must not collapse two rows into one mark.
     const keys = new RowKeys(rows, (i) => `${this.id}-${i}`)
@@ -144,21 +122,9 @@ export class BubbleSeries {
       const colorValue = config.colorField ? readNumber(datum, config.colorField) : value
       colorValues.push(colorValue)
 
-      let lonLat = coordinatesOf(datum)
-      let world = lonLat ? projectVisible(viewport, lonLat) : null
-
-      if (!lonLat) {
-        const centroid = centroidByDatum.get(datum)
-        if (centroid) {
-          lonLat = centroid.lonLat
-          world = centroid.world
-        }
-      }
-
-      if (!lonLat) {
-        missingPosition++
-        return
-      }
+      const lonLat = placed.positions[i]
+      if (!lonLat) return
+      const world = projectVisible(viewport, lonLat)
 
       resolved.push({
         ...keys.at(i),
@@ -176,9 +142,9 @@ export class BubbleSeries {
     const repeated = keys.warning('bubble')
     if (repeated) this.warnings.push(repeated)
 
-    if (missingPosition) {
+    if (placed.missing) {
       this.warnings.push(
-        `${missingPosition} bubble datum(s) had no position: supply lon/lat, or a joinBy that matches geometry so the centroid can be used`,
+        `${placed.missing} bubble datum(s) had no position: supply lon/lat, or a joinBy that matches geometry so the centroid can be used`,
       )
     }
 
@@ -328,21 +294,6 @@ function defaultRadiusRange(width: number, height: number): [number, number] {
   const shorter = Math.min(width || 600, height || 400)
   const max = Math.max(8, Math.min(40, Math.round(shorter / 17)))
   return [Math.max(1.5, max * 0.1), max]
-}
-
-function hasCoordinates(datum: BubbleDatum): boolean {
-  return coordinatesOf(datum) !== null
-}
-
-/** Accepts `lon`/`lat`, or `lng`/`lat`, the other spelling common in location data. */
-function coordinatesOf(datum: BubbleDatum): LonLat | null {
-  if (!datum || typeof datum !== 'object') return null
-  const lon =
-    typeof datum.lon === 'number' ? datum.lon : typeof datum.lng === 'number' ? datum.lng : null
-  const lat = typeof datum.lat === 'number' ? datum.lat : null
-  if (lon == null || lat == null) return null
-  if (!Number.isFinite(lon) || !Number.isFinite(lat)) return null
-  return [lon, lat]
 }
 
 function formatValue(v: number): string {

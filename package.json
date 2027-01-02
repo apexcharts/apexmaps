@@ -74,7 +74,7 @@
     "test": "vitest run",
     "test:watch": "vitest",
     "test:coverage": "vitest run --coverage",
-    "test:e2e": "node e2e/story-scroll.spec.pw.mjs && node e2e/story-step.spec.pw.mjs && node e2e/shadow-maps.spec.pw.mjs && node e2e/legend-gradient.spec.pw.mjs && node e2e/ignite-ui.spec.pw.mjs",
+    "test:e2e": "node e2e/story-scroll.spec.pw.mjs && node e2e/story-step.spec.pw.mjs && node e2e/shadow-maps.spec.pw.mjs && node e2e/legend-gradient.spec.pw.mjs && node e2e/ignite-ui.spec.pw.mjs && node e2e/columns.spec.pw.mjs && node e2e/columns-motion.spec.pw.mjs && node e2e/spikes.spec.pw.mjs",
     "data:build": "node --max-old-space-size=4096 scripts/build-geo.mjs"
   },
   "keywords": [

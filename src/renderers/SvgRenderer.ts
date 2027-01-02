@@ -128,6 +128,67 @@ export interface MarkSpec {
   hitRadius?: number
 }
 
+/**
+ * One face of a pixel map's columns, outlined in world space. Faces arrive in
+ * the order they must be painted, back row first (see `series/Pixel`).
+ */
+export interface ColumnFaceSpec {
+  /** Stable within the series while the lattice is: row, region and face. */
+  key: string
+  /** The region's feature index, so the face answers the pointer as its region. */
+  item: number
+  featureKey: string
+  /** The lattice row, back to front, which is the order the faces are painted in. */
+  row: number
+  d: string
+  fill: string
+  /** The light rim a top carries. */
+  stroke?: string
+  /**
+   * A globe's spike behind the sphere: drawn in a group clipped to the outside
+   * of the disc, under every spike on the near side.
+   */
+  far?: boolean
+}
+
+/**
+ * One spike: a base in world space and its outline relative to it in screen
+ * pixels, so a pan or a zoom moves it with one write and never reshapes it.
+ * Spikes arrive in the order they must be painted (see `series/Spike`).
+ */
+export interface SpikeSpec {
+  key: string
+  item: number
+  world: WorldPoint
+  /** The tip, relative to the base, in screen pixels. */
+  tip: [number, number]
+  /** The base's right-hand corner, relative to the base; the left is its mirror. */
+  side: [number, number]
+  /** Behind a globe: drawn in the group clipped to the outside of the disc. */
+  far: boolean
+  /** The lit half, which is the whole spike under the shaded half: the exact colour. */
+  fill: string
+  /** The shaded right-hand half. */
+  shade: string
+}
+
+/** A globe's disc in world space, which far spikes are clipped to the outside of. */
+export interface DiscSpec {
+  cx: number
+  cy: number
+  r: number
+}
+
+/**
+ * Spikes painted per band when batched: this many bands, each a few paths.
+ * Enough that a tall spike in front still covers most of what is behind it,
+ * few enough that a batched series stays a handful of elements.
+ */
+const SPIKE_BANDS = 8
+
+/** Identifies a renderer in the ids of the clip paths it puts in its defs. */
+let RENDERER_SEQ = 0
+
 export interface PathSpec {
   key: string
   item: number
@@ -185,6 +246,13 @@ export class SvgRenderer {
   paints: PaintRegistry | null = null
 
   private readonly pathsByKey = new Map<string, SVGPathElement>()
+  /**
+   * Column faces, kept apart from `pathsByKey` so the region lookups (`markFor`,
+   * the layout morph, pruning) never mistake a face for the region it belongs to.
+   */
+  private readonly columnsByKey = new Map<string, SVGPathElement>()
+  /** The faces of each region, by `seriesId:featureKey`, for hover. */
+  private readonly columnsByFeature = new Map<string, SVGPathElement[]>()
   /** Calibrated geometry of live flow paths, so a camera change can rescale them. */
   private readonly flowByKey = new Map<string, FlowSpec>()
   /** The scale factor last written, so an unchanged camera writes nothing. */
@@ -194,6 +262,16 @@ export class SvgRenderer {
   /** World positions of live symbols, so a camera change can reposition them. */
   private readonly symbolWorld = new Map<string, WorldPoint>()
   private readonly markWorld = new Map<string, WorldPoint>()
+  /** One group per spike, by `seriesId:key`, and where its base is. */
+  private readonly spikesByKey = new Map<string, SVGGElement>()
+  private readonly spikeWorld = new Map<string, WorldPoint>()
+  /** A batched series' spikes, by series id, so a camera change can repaint them. */
+  private readonly spikeBatches = new Map<string, SpikeSpec[]>()
+  /** The disc each spike series' far group is clipped outside of, by series id. */
+  private readonly spikeDiscs = new Map<string, DiscSpec>()
+  /** World-space clips for a pixel globe's far spikes, by series id. */
+  private readonly columnClips = new Map<string, SVGClipPathElement>()
+  private readonly uid = RENDERER_SEQ++
 
   constructor({ viewport }: { viewport: Viewport }) {
     this.viewport = viewport
@@ -295,6 +373,228 @@ export class SvgRenderer {
       // groups rather than loose shapes.
       el.setAttribute('transform', `translate(${sx},${sy})`)
     }
+    for (const [key, world] of this.spikeWorld) {
+      const el = this.spikesByKey.get(key)
+      if (!el) continue
+      const [sx, sy] = this.viewport.worldToScreen(world)
+      el.setAttribute('transform', `translate(${round2(sx)},${round2(sy)})`)
+    }
+    // A batched series is a few paths in screen space, so a camera change
+    // rewrites them; the clip outside a globe's disc follows the disc.
+    for (const seriesId of this.spikeBatches.keys()) this.paintSpikeBatch(seriesId)
+    for (const seriesId of this.spikeDiscs.keys()) this.placeSpikeClip(seriesId)
+  }
+
+  /**
+   * Draw (or update) a spike series, in the symbol layer: spikes keep their
+   * size as the reader zooms, as bubbles do.
+   *
+   * Each spike is a group holding two triangles, the whole spike in its exact
+   * colour and its right-hand half shaded over it, which is what makes a flat
+   * triangle read as a cone standing up. The group carries the data, so the
+   * pointer finds the spike whichever half it lands on, and moving a spike is
+   * one write to its transform. Groups are kept by key and re-appended only
+   * when the paint order changes, which on a turning globe is most frames and
+   * on a flat map only when the data changes.
+   *
+   * Far spikes, whose base has turned behind a globe, go in a group of their
+   * own clipped to the outside of the disc (`disc`), so the part of them the
+   * globe hides is not drawn across its face. They are painted first, under
+   * every spike on the near side.
+   *
+   * `batched` paints the spikes as a few paths per band of the paint order
+   * instead, for series too large for an element each. Those let the pointer
+   * through; the map finds a batched spike by proximity.
+   */
+  drawSpikes({
+    spikes,
+    seriesId,
+    batched = false,
+    opacity = 0.9,
+    stroke,
+    disc = null,
+  }: {
+    spikes: SpikeSpec[]
+    seriesId: string
+    batched?: boolean
+    opacity?: number
+    stroke?: StrokeOptions
+    disc?: DiscSpec | null
+  }): void {
+    if (!this.symbolLayer) return
+    const group = this.ensureGroup(this.symbolLayer, seriesId, 'apexmaps-spikes')
+    // On the group, not each spike, so where spikes overlap they read as one
+    // layer of colour rather than stacking darker where they cross.
+    group.setAttribute('opacity', String(opacity))
+    const strokeColor = stroke?.color && stroke.color !== 'none' ? stroke.color : null
+    const strokeWidth = strokeColor ? (stroke?.width ?? 1) : 0
+    if (strokeColor) {
+      group.setAttribute('stroke', strokeColor)
+      group.setAttribute('stroke-width', String(strokeWidth))
+      group.setAttribute('stroke-linejoin', 'round')
+    } else {
+      group.removeAttribute('stroke')
+      group.removeAttribute('stroke-width')
+    }
+
+    const far = this.spikeSubgroup(group, 'apexmaps-spikes-far')
+    const near = this.spikeSubgroup(group, 'apexmaps-spikes-near')
+    if (disc && spikes.some((s) => s.far)) {
+      this.spikeDiscs.set(seriesId, disc)
+      far.setAttribute('clip-path', `url(#${this.placeSpikeClip(seriesId)})`)
+    } else {
+      this.spikeDiscs.delete(seriesId)
+      remove(this.defs?.querySelector(`#${this.spikeClipId(seriesId)}`) ?? null)
+      far.removeAttribute('clip-path')
+    }
+
+    if (batched) {
+      this.clearSpikeElements(seriesId)
+      this.spikeBatches.set(seriesId, spikes)
+      this.paintSpikeBatch(seriesId)
+      return
+    }
+    this.spikeBatches.delete(seriesId)
+    for (const el of Array.from(group.querySelectorAll('.apexmaps-spike-batch'))) el.remove()
+
+    const seen = new Set<string>()
+    const wanted: { far: SVGGElement[]; near: SVGGElement[] } = { far: [], near: [] }
+    for (const spec of spikes) {
+      const key = `${seriesId}:${spec.key}`
+      seen.add(key)
+      let el = this.spikesByKey.get(key)
+      if (!el) {
+        el = svg('g', { class: 'apexmaps-spike' }) as SVGGElement
+        el.appendChild(svg('path', { class: 'apexmaps-spike-lit' }))
+        el.appendChild(svg('path', { class: 'apexmaps-spike-shade', stroke: 'none' }))
+        this.spikesByKey.set(key, el)
+      }
+      el.setAttribute('data-key', spec.key)
+      el.setAttribute('data-item', String(spec.item))
+      el.setAttribute('data-series', seriesId)
+      const [sx, sy] = this.viewport.worldToScreen(spec.world)
+      this.spikeWorld.set(key, spec.world)
+      el.setAttribute('transform', `translate(${round2(sx)},${round2(sy)})`)
+      const [lit, shade] = el.children as unknown as [SVGPathElement, SVGPathElement]
+      lit.setAttribute('d', spikeOutline(0, 0, spec, false))
+      shade.setAttribute('d', spikeOutline(0, 0, spec, true))
+      // What hover tints from and returns to, read off each half.
+      lit.setAttribute('fill', spec.fill)
+      lit.setAttribute('data-fill', spec.fill)
+      shade.setAttribute('fill', spec.shade)
+      shade.setAttribute('data-fill', spec.shade)
+      ;(spec.far ? wanted.far : wanted.near).push(el)
+    }
+    for (const [key, el] of this.spikesByKey) {
+      if (!key.startsWith(`${seriesId}:`) || seen.has(key)) continue
+      remove(el)
+      this.spikesByKey.delete(key)
+      this.spikeWorld.delete(key)
+    }
+    reorder(far, wanted.far)
+    reorder(near, wanted.near)
+  }
+
+  /** A spike series' far or near group, created on first use, far first. */
+  private spikeSubgroup(group: SVGGElement, className: string): SVGGElement {
+    let sub = group.querySelector<SVGGElement>(`:scope > g.${className}`)
+    if (!sub) {
+      sub = svg('g', { class: className }) as SVGGElement
+      if (className === 'apexmaps-spikes-far') group.insertBefore(sub, group.firstChild)
+      else group.appendChild(sub)
+    }
+    return sub
+  }
+
+  private spikeClipId(seriesId: string): string {
+    return `apexmaps-spike-clip-${this.uid}-${seriesId}`
+  }
+
+  /**
+   * Write the clip outside a spike series' globe: the whole plot and well past
+   * it, less the disc, filled even-odd. In screen space, like the spikes, so
+   * it follows the disc as the camera moves. Returns its id.
+   */
+  private placeSpikeClip(seriesId: string): string {
+    const id = this.spikeClipId(seriesId)
+    const disc = this.spikeDiscs.get(seriesId)
+    if (!this.defs || !disc) return id
+    let clip = this.defs.querySelector<SVGClipPathElement>(`#${id}`)
+    if (!clip) {
+      clip = svg('clipPath', { id, clipPathUnits: 'userSpaceOnUse' }) as SVGClipPathElement
+      clip.appendChild(svg('path', { 'clip-rule': 'evenodd' }))
+      this.defs.appendChild(clip)
+    }
+    const [cx, cy] = this.viewport.worldToScreen([disc.cx, disc.cy])
+    const r = disc.r * (this.viewport.camera.k || 1)
+    const w = this.viewport.width || 1000
+    const h = this.viewport.height || 1000
+    clip.firstElementChild?.setAttribute('d', outsideDisc(cx, cy, r, w, h))
+    return id
+  }
+
+  /** Repaint a batched spike series from its specs at the current camera. */
+  private paintSpikeBatch(seriesId: string): void {
+    const spikes = this.spikeBatches.get(seriesId)
+    const group = this.symbolLayer?.querySelector<SVGGElement>(`g[data-series="${seriesId}"]`)
+    if (!spikes || !group) return
+    const far = this.spikeSubgroup(group, 'apexmaps-spikes-far')
+    const near = this.spikeSubgroup(group, 'apexmaps-spikes-near')
+    const paint = (target: SVGGElement, list: SpikeSpec[]) => {
+      // Consecutive bands of the paint order; within a band one path per
+      // colour for the spikes and one per shade for their shaded halves.
+      const out: { fill: string; d: string; shade: boolean }[] = []
+      const size = Math.max(1, Math.ceil(list.length / SPIKE_BANDS))
+      for (let start = 0; start < list.length; start += size) {
+        const lit = new Map<string, string>()
+        const shaded = new Map<string, string>()
+        for (const spec of list.slice(start, start + size)) {
+          const [sx, sy] = this.viewport.worldToScreen(spec.world)
+          lit.set(spec.fill, (lit.get(spec.fill) ?? '') + spikeOutline(sx, sy, spec, false))
+          shaded.set(spec.shade, (shaded.get(spec.shade) ?? '') + spikeOutline(sx, sy, spec, true))
+        }
+        for (const [fill, d] of lit) out.push({ fill, d, shade: false })
+        for (const [fill, d] of shaded) out.push({ fill, d, shade: true })
+      }
+      const paths = Array.from(target.querySelectorAll<SVGPathElement>('.apexmaps-spike-batch'))
+      out.forEach((entry, i) => {
+        let path = paths[i]
+        if (!path) {
+          path = svg('path', {
+            class: 'apexmaps-spike-batch',
+            'aria-hidden': 'true',
+          }) as SVGPathElement
+          target.appendChild(path)
+        }
+        path.setAttribute('d', entry.d)
+        path.setAttribute('fill', entry.fill)
+        if (entry.shade) path.setAttribute('stroke', 'none')
+        else path.removeAttribute('stroke')
+      })
+      for (const path of paths.slice(out.length)) path.remove()
+    }
+    paint(
+      far,
+      spikes.filter((s) => s.far),
+    )
+    paint(
+      near,
+      spikes.filter((s) => !s.far),
+    )
+  }
+
+  private clearSpikeElements(seriesId: string): void {
+    for (const [key, el] of this.spikesByKey) {
+      if (!key.startsWith(`${seriesId}:`)) continue
+      remove(el)
+      this.spikesByKey.delete(key)
+      this.spikeWorld.delete(key)
+    }
+  }
+
+  /** A spike's group, for hover and selection styling. */
+  spikeFor(seriesId: string, key: string | number): SVGGElement | undefined {
+    return this.spikesByKey.get(`${seriesId}:${key}`)
   }
 
   /**
@@ -428,6 +728,231 @@ export class SvgRenderer {
     // Unconditional: a series that *stops* painting has to have its defs cleared,
     // and that is exactly the pass where `paint` is absent.
     this.paints?.pruneSeries(seriesId, paintsSeen)
+  }
+
+  /**
+   * Draw (or update) a pixel map's columns, in a group of their own after the
+   * series' region paths.
+   *
+   * One path per lattice row, region and face, so the back-to-front order the
+   * series worked out is the document order, and the faces answer the pointer:
+   * each carries its region's `data-series`, `data-item` and `data-key`, so a
+   * tall column standing in front of another region names itself, which is what
+   * the reader sees. A layer the pointer passed through would hand the event to
+   * the outline behind it, and the tooltip would name a region that is hidden.
+   *
+   * Faces are reused by key, so a data update rewrites their geometry and fill
+   * in place. The order only changes when a face appears or goes (a region
+   * rising from the ground, or falling back to it), and only then is the layer
+   * put back in order.
+   *
+   * An empty list removes the layer, which is how a series drops its height.
+   *
+   * On a globe the faces are radial spikes, and the order changes as the globe
+   * turns, so the layer is put back in order whenever it differs. The spikes
+   * behind the globe (`far`) go in a group of their own at the start of the
+   * layer, clipped to the outside of `disc`: a pixel globe has no opaque disc
+   * to hide them behind, so without the clip the hidden part of each would be
+   * drawn across the globe's face, between the dots.
+   */
+  drawColumns({
+    faces,
+    seriesId,
+    disc = null,
+  }: {
+    faces: ColumnFaceSpec[]
+    seriesId: string
+    disc?: DiscSpec | null
+  }): void {
+    if (!this.marksLayer) return
+    const prefix = `${seriesId}:`
+    for (const key of this.columnsByFeature.keys()) {
+      if (key.startsWith(prefix)) this.columnsByFeature.delete(key)
+    }
+    const series = this.marksLayer.querySelector<SVGGElement>(`g[data-series="${seriesId}"]`)
+    let layer = series?.querySelector<SVGGElement>(':scope > g.apexmaps-columns') ?? null
+    if (!faces.length || !series) {
+      this.clearColumns(seriesId)
+      remove(layer)
+      return
+    }
+    if (!layer) layer = svg('g', { class: 'apexmaps-columns' }) as SVGGElement
+
+    const seen = new Set<string>()
+    const ordered: SVGPathElement[] = []
+    const behind: SVGPathElement[] = []
+    let changed = false
+    for (const spec of faces) {
+      const key = `${seriesId}:col:${spec.key}`
+      seen.add(key)
+      let path = this.columnsByKey.get(key)
+      if (!path) {
+        path = svg('path', {
+          class: 'apexmaps-column',
+          dataset: {
+            key: spec.featureKey,
+            item: spec.item,
+            index: spec.item,
+            series: seriesId,
+            row: spec.row,
+          },
+        })
+        this.columnsByKey.set(key, path)
+        changed = true
+      }
+      // Written every pass, as for the region paths: a face keeps its key when
+      // the geometry changes order, and a stale index names the wrong region.
+      path.setAttribute('data-item', String(spec.item))
+      path.setAttribute('data-index', String(spec.item))
+      path.setAttribute('d', spec.d)
+      path.setAttribute('fill', spec.fill)
+      // What hover darkens from and returns to, read off the face itself.
+      path.setAttribute('data-fill', spec.fill)
+      if (spec.stroke) {
+        path.setAttribute('stroke', spec.stroke)
+        path.setAttribute('stroke-width', '0.6')
+        path.setAttribute('stroke-linejoin', 'round')
+        path.setAttribute('vector-effect', 'non-scaling-stroke')
+      } else {
+        path.removeAttribute('stroke')
+      }
+      ;(spec.far ? behind : ordered).push(path)
+      const byFeature = `${prefix}${spec.featureKey}`
+      const list = this.columnsByFeature.get(byFeature)
+      if (list) list.push(path)
+      else this.columnsByFeature.set(byFeature, [path])
+    }
+    for (const [key, el] of this.columnsByKey) {
+      if (!key.startsWith(prefix) || seen.has(key)) continue
+      remove(el)
+      this.columnsByKey.delete(key)
+      changed = true
+    }
+    let farGroup = layer.querySelector<SVGGElement>(':scope > g.apexmaps-columns-far')
+    if (behind.length || (disc && farGroup)) {
+      if (!farGroup) {
+        farGroup = svg('g', { class: 'apexmaps-columns-far' }) as SVGGElement
+        changed = true
+      }
+      if (disc) farGroup.setAttribute('clip-path', `url(#${this.placeColumnClip(seriesId, disc)})`)
+      reorder(farGroup, behind)
+    } else if (farGroup) {
+      remove(farGroup)
+      farGroup = null
+      changed = true
+    }
+    const wanted: Element[] = farGroup ? [farGroup, ...ordered] : ordered
+    if (changed) for (const el of wanted) layer.appendChild(el)
+    else reorder(layer, wanted)
+    // Last in the series group every pass: a region path created by a later
+    // update is appended to the group and would otherwise paint over the columns.
+    if (series.lastElementChild !== layer) series.appendChild(layer)
+  }
+
+  /**
+   * Write the clip outside a pixel globe's disc, in world space like the
+   * spikes it clips: a turn keeps the projection's scale and translate, so it
+   * only moves when the map is refitted. Returns its id.
+   */
+  private placeColumnClip(seriesId: string, disc: DiscSpec): string {
+    const id = `apexmaps-column-clip-${this.uid}-${seriesId}`
+    let clip = this.columnClips.get(seriesId)
+    if (!clip && this.defs) {
+      clip = svg('clipPath', { id, clipPathUnits: 'userSpaceOnUse' }) as SVGClipPathElement
+      clip.appendChild(svg('path', { 'clip-rule': 'evenodd' }))
+      this.defs.appendChild(clip)
+      this.columnClips.set(seriesId, clip)
+    }
+    const w = this.viewport.width || 1000
+    const h = this.viewport.height || 1000
+    clip?.firstElementChild?.setAttribute('d', outsideDisc(disc.cx, disc.cy, disc.r, w, h))
+    return id
+  }
+
+  /**
+   * Rewrite the outlines of faces already drawn, and nothing else: one frame of
+   * a grow or a tween. Fill, order and identity are left alone, so a frame costs
+   * one attribute per face and a hovered face keeps its tint.
+   *
+   * Returns false, having written nothing, when a face in the list is not on
+   * the map; the caller draws the frame with `drawColumns` instead.
+   */
+  moveColumns({ faces, seriesId }: { faces: ColumnFaceSpec[]; seriesId: string }): boolean {
+    const paths: SVGPathElement[] = []
+    for (const spec of faces) {
+      const path = this.columnsByKey.get(`${seriesId}:col:${spec.key}`)
+      if (!path) return false
+      paths.push(path)
+    }
+    for (let i = 0; i < faces.length; i++) paths[i].setAttribute('d', faces[i].d)
+    return true
+  }
+
+  /**
+   * Draw a hovered or focused region's columns raised, in a group above every
+   * series, or take them down with an empty list.
+   *
+   * A copy rather than the faces themselves moved: the originals stay where
+   * they are as the pointer's targets, and the copy lets the pointer through
+   * (see `.apexmaps-column-lift`), so the raised block can never take the hover
+   * from the region it belongs to and hand it to whatever it now covers.
+   *
+   * @param lift How far the block is raised, in world units, which is where
+   *   the stylesheet's short rise starts from.
+   * @param rise Play that rise. Off when the map is not animating, so the
+   *   block is simply there, and off when a frame of a tween redraws a block
+   *   already up, which would otherwise play it again.
+   */
+  drawColumnLift({
+    faces,
+    lift = 0,
+    rise = false,
+  }: {
+    faces: readonly ColumnFaceSpec[]
+    lift?: number
+    rise?: boolean
+  }): void {
+    const previous = this.marksLayer?.querySelector(':scope > g.apexmaps-column-lift') ?? null
+    if (!faces.length || !this.marksLayer) {
+      remove(previous)
+      return
+    }
+    const group = svg('g', {
+      class: rise && !previous ? 'apexmaps-column-lift is-rising' : 'apexmaps-column-lift',
+      'aria-hidden': 'true',
+    })
+    group.style.setProperty('--apexmaps-lift', `${lift}px`)
+    for (const spec of faces) {
+      const path = svg('path', { d: spec.d, fill: spec.fill })
+      if (spec.stroke) {
+        path.setAttribute('stroke', spec.stroke)
+        path.setAttribute('stroke-width', '0.6')
+        path.setAttribute('stroke-linejoin', 'round')
+        path.setAttribute('vector-effect', 'non-scaling-stroke')
+      }
+      group.appendChild(path)
+    }
+    if (previous) previous.replaceWith(group)
+    else this.marksLayer.appendChild(group)
+  }
+
+  /** The faces of a region's columns, for hover. Empty when it has none. */
+  columnsFor(seriesId: string, key: string | number): readonly SVGPathElement[] {
+    return this.columnsByFeature.get(`${seriesId}:${key}`) ?? []
+  }
+
+  private clearColumns(seriesId: string): void {
+    remove(this.columnClips.get(seriesId) ?? null)
+    this.columnClips.delete(seriesId)
+    const prefix = `${seriesId}:`
+    for (const [key, el] of this.columnsByKey) {
+      if (!key.startsWith(prefix)) continue
+      remove(el)
+      this.columnsByKey.delete(key)
+    }
+    for (const key of this.columnsByFeature.keys()) {
+      if (key.startsWith(prefix)) this.columnsByFeature.delete(key)
+    }
   }
 
   /**
@@ -986,7 +1511,8 @@ export class SvgRenderer {
     return (
       this.pathFor(seriesId, key) ??
       this.symbolFor(seriesId, key) ??
-      this.markGroupFor(seriesId, key)
+      this.markGroupFor(seriesId, key) ??
+      this.spikeFor(seriesId, key)
     )
   }
 
@@ -1026,6 +1552,7 @@ export class SvgRenderer {
 
   /** Remove every mark belonging to a series, e.g. when its type changes. */
   clearSeries(seriesId: string): void {
+    this.clearColumns(seriesId)
     for (const [key, el] of this.pathsByKey) {
       if (key.startsWith(`${seriesId}:`)) {
         remove(el)
@@ -1047,6 +1574,12 @@ export class SvgRenderer {
         this.markWorld.delete(key)
       }
     }
+    this.clearSpikeElements(seriesId)
+    this.spikeBatches.delete(seriesId)
+    this.spikeDiscs.delete(seriesId)
+    remove(this.defs?.querySelector(`#${this.spikeClipId(seriesId)}`) ?? null)
+    remove(this.columnClips.get(seriesId) ?? null)
+    this.columnClips.delete(seriesId)
     remove(this.marksLayer?.querySelector(`g[data-series="${seriesId}"]`) ?? null)
     remove(this.symbolLayer?.querySelector(`g[data-series="${seriesId}"]`) ?? null)
     this.paints?.clearSeries(seriesId)
@@ -1065,11 +1598,18 @@ export class SvgRenderer {
     this.overlayLayer = null
     this.defs = null
     this.pathsByKey.clear()
+    this.columnsByKey.clear()
+    this.columnsByFeature.clear()
     this.flowByKey.clear()
     this.symbolsByKey.clear()
     this.symbolWorld.clear()
     this.marksByKey.clear()
     this.markWorld.clear()
+    this.spikesByKey.clear()
+    this.spikeWorld.clear()
+    this.spikeBatches.clear()
+    this.spikeDiscs.clear()
+    this.columnClips.clear()
   }
 
   private ensureGroup(parent: SVGGElement, seriesId: string, className: string): SVGGElement {
@@ -1098,4 +1638,47 @@ export class SvgRenderer {
       store.delete(key)
     }
   }
+}
+
+/** Two decimals: a spike is a few pixels across, and more digits are bytes. */
+function round2(v: number): number {
+  return Math.round(v * 100) / 100
+}
+
+/**
+ * A spike's outline at `(x, y)`: the whole triangle, base corners and tip, or
+ * with `half` its right-hand half, from the middle of the base.
+ */
+function spikeOutline(x: number, y: number, spec: SpikeSpec, half: boolean): string {
+  const [tx, ty] = spec.tip
+  const [px, py] = spec.side
+  const start = half ? `M${round2(x)},${round2(y)}` : `M${round2(x - px)},${round2(y - py)}`
+  return `${start}L${round2(x + tx)},${round2(y + ty)}L${round2(x + px)},${round2(y + py)}Z`
+}
+
+/**
+ * Everything but a circle: a rectangle three plot sizes across, with the disc
+ * cut out of it under the even-odd rule, so a clip to it keeps what stands
+ * past the limb and drops what lies over the globe's face.
+ */
+function outsideDisc(cx: number, cy: number, r: number, w: number, h: number): string {
+  const c = (v: number) => round2(v)
+  return (
+    `M${-w},${-h}H${2 * w}V${2 * h}H${-w}Z` +
+    `M${c(cx - r)},${c(cy)}A${c(r)},${c(r)} 0 1,0 ${c(cx + r)},${c(cy)}` +
+    `A${c(r)},${c(r)} 0 1,0 ${c(cx - r)},${c(cy)}Z`
+  )
+}
+
+/**
+ * Put `wanted` in `parent` in that order, touching the DOM only when the
+ * order on screen differs: re-appending moves an element, and a flat map whose
+ * order has not changed should cost nothing.
+ */
+function reorder(parent: Element, wanted: readonly Element[]): void {
+  const current = parent.children
+  let same = current.length === wanted.length
+  for (let i = 0; same && i < wanted.length; i++) same = current[i] === wanted[i]
+  if (same) return
+  for (const el of wanted) parent.appendChild(el)
 }

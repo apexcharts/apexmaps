@@ -1,0 +1,560 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Pixel columns · ApexMaps</title>
+    <link rel="stylesheet" href="_shared.css" />
+    <style>
+      .controls {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: 12px 28px;
+        margin: 4px 0 14px;
+      }
+      .control {
+        display: flex;
+        align-items: center;
+        gap: 10px;
+        min-width: 0;
+      }
+      .control input[type='range'] {
+        width: 140px;
+      }
+      .control .readout {
+        flex: 0 0 auto;
+        min-width: 44px;
+        text-align: right;
+        font-variant-numeric: tabular-nums;
+      }
+      .hidden-readout {
+        margin: 12px 0 0;
+        min-height: 1.4em;
+      }
+    </style>
+  </head>
+  <body>
+    <main class="wrap wrap--wide" style="padding-top: 40px">
+      <div class="stack-lg">
+        <section class="figure figure--bleed">
+          <p class="kicker kicker--accent">Pixel columns</p>
+          <div class="figure__head">
+            <div>
+              <h1 class="title title--lg">A pixel map, stood up</h1>
+              <p class="dek">
+                The same lattice of dots, tipped back to a fixed oblique view so each dot can stand up
+                as a column. Colour still carries the value; height repeats it, so the tall places
+                read at a glance and the legend says how tall a value stands. Hover a column to
+                raise its country above the rest, or mute a class in the legend to lay it flat and
+                see what it was hiding.
+              </p>
+            </div>
+            <div class="stats">
+              <div>
+                <div class="stat__value" id="stat-faces">0</div>
+                <div class="stat__label">Column faces</div>
+              </div>
+              <div>
+                <div class="stat__value" id="stat-hidden">0</div>
+                <div class="stat__label">Hidden countries</div>
+              </div>
+            </div>
+          </div>
+
+          <div class="controls">
+            <div class="control">
+              <span class="label">Height</span>
+              <div class="seg" id="height" role="group" aria-label="Height">
+                <button data-value="on" aria-pressed="true">On</button>
+                <button data-value="off" aria-pressed="false">Off</button>
+              </div>
+            </div>
+            <div class="control">
+              <span class="label">One column is</span>
+              <div class="seg" id="per" role="group" aria-label="What one column shows">
+                <button data-value="region" aria-pressed="true">Its country</button>
+                <button data-value="dot" aria-pressed="false">A share</button>
+                <button data-value="points" aria-pressed="false">Cities on it</button>
+              </div>
+            </div>
+            <div class="control">
+              <span class="label">Shape</span>
+              <div class="seg" id="shape" role="group" aria-label="Shape">
+                <button data-value="hexagon" aria-pressed="true">Hexagon</button>
+                <button data-value="circle" aria-pressed="false">Circle</button>
+                <button data-value="square" aria-pressed="false">Square</button>
+                <button data-value="diamond" aria-pressed="false">Diamond</button>
+              </div>
+            </div>
+            <div class="control">
+              <label class="label" for="tilt">Tilt</label>
+              <input id="tilt" type="range" min="0" max="60" step="5" value="35" />
+              <span class="readout" id="tilt-readout">35°</span>
+            </div>
+          </div>
+
+          <div class="plot" id="map"></div>
+          <p class="note hidden-readout" id="hidden" aria-live="polite"></p>
+          <p class="source">
+            <span
+              ><b>Illustrative data.</b> A smooth field over the globe, identical on every load.
+              City populations: UN World Urbanization Prospects, 2018 revision.</span
+            >
+            <span><b>Geometry</b> Natural Earth 1:110m, built-in registry</span>
+            <span><b>Projection</b> Equal Earth, cropped below 58&deg;S</span>
+          </p>
+        </section>
+
+        <div class="two">
+          <section class="card">
+            <p class="kicker">What was passed</p>
+            <h2>One option on a pixel series</h2>
+            <p class="note">
+              <code>height: true</code> stands every dot at its country's value, so colour and height
+              say the same thing. The map tips back to 35 degrees on its own and is fitted so the
+              tallest column stays inside the plot, which is eight rows of dots tall unless
+              <code>range</code> says otherwise. Columns are drawn back row first and each face
+              answers the pointer as its country, so a tall column in front names itself rather
+              than the country hidden behind it.
+            </p>
+            <pre>
+series: [{
+  type: 'pixel',
+  joinBy: 'name',
+  data,
+  shape: 'hexagon',
+  height: true,          // or { field, per, data, range, scale }
+}],
+geo: { view: { tilt: 35 } },   // 'auto' by default
+states: { hover: { lift: 6 } } // how far a hovered column rises</pre
+            >
+          </section>
+
+          <section class="card">
+            <p class="kicker">Reading it honestly</p>
+            <h2>Colour first, height second</h2>
+            <p class="note">
+              A column is judged against its neighbours, and the columns in front often hide their
+              bases, so height is a second reading of the value rather than the first. With one
+              column per country, a large country's block grows with its area as well as its value:
+              that is right for a rate like this index, and wrong for a total.
+              <b>A share</b> splits a total evenly between a country's dots, so the volume of its
+              block is the total. <b>Cities on it</b> bins points onto the lattice instead, so each
+              city rises as a peak out of flat ground.
+            </p>
+            <p class="note">
+              One fixed view also means tall rows in front can hide countries behind them. The line
+              under the map names them, as the development diagnostics do. Hovering or focusing one
+              raises it into view, and muting the tall classes lays them flat.
+            </p>
+          </section>
+        </div>
+
+        <section class="figure figure--bleed figure--night">
+          <p class="kicker">Spikes</p>
+          <div class="figure__head">
+            <div>
+              <h2 class="title title--lg">Spikes on a turning globe</h2>
+              <p class="dek">
+                A globe cannot be tipped back, since it is already seen from the side, so height
+                stands off it instead. Standing up, every spike rises straight up the screen and
+                lengths can be compared. Radial, each stands out from the centre of the sphere,
+                so the spikes near the limb rise into the sky, some from cities that have already
+                turned out of sight. The view sits well south of the cities so most of them stand
+                near the top limb, where radial spikes show their length.
+              </p>
+            </div>
+            <div class="stats">
+              <div>
+                <div class="stat__value" id="stat-spikes">0</div>
+                <div class="stat__label">Spikes drawn</div>
+              </div>
+              <div>
+                <div class="stat__value" id="stat-far">0</div>
+                <div class="stat__label">Past the limb</div>
+              </div>
+            </div>
+          </div>
+
+          <div class="controls">
+            <div class="control">
+              <span class="label">Spikes stand</span>
+              <div class="seg" id="direction" role="group" aria-label="Which way spikes stand">
+                <button data-value="radial" aria-pressed="true">Radial</button>
+                <button data-value="up" aria-pressed="false">Up</button>
+              </div>
+            </div>
+            <div class="control">
+              <span class="label">On</span>
+              <div class="seg" id="stand" role="group" aria-label="What stands">
+                <button data-value="cities" aria-pressed="true">Cities</button>
+                <button data-value="lattice" aria-pressed="false">Every dot</button>
+              </div>
+            </div>
+            <div class="control">
+              <span class="label">Turning</span>
+              <div class="seg" id="turning" role="group" aria-label="Turning">
+                <button data-value="on" aria-pressed="true">On</button>
+                <button data-value="off" aria-pressed="false">Off</button>
+              </div>
+            </div>
+          </div>
+
+          <div class="plot" id="globe"></div>
+          <p class="source">
+            <span
+              ><b>Data.</b> City populations: UN World Urbanization Prospects, 2018 revision. The
+              lattice shows the same illustrative index as the map above.</span
+            >
+            <span><b>Geometry</b> Natural Earth 1:110m, built-in registry</span>
+            <span><b>Projection</b> Orthographic</span>
+          </p>
+        </section>
+
+        <div class="two">
+          <section class="card">
+            <p class="kicker">What was passed</p>
+            <h2>A spike series</h2>
+            <p class="note">
+              Spikes are placed as bubbles are, by <code>lon</code>/<code>lat</code> or by a join to
+              a region, and their length is linear, because a spike is read by how tall it is.
+              They are painted back to front and keep their size on screen as the reader zooms.
+              Standing up, spikes are free on any map, a globe included. <code>direction:
+              'radial'</code> stands them off a globe and is part of the licensed third dimension,
+              as is a pixel series with height on a globe, which stands every dot up as a spike.
+            </p>
+            <pre>
+series: [{
+  type: 'spike',
+  name: 'Urban population (M)',
+  data: cities,            // { name, lon, lat, value }
+  direction: 'radial',     // 'up' by default
+  height: { range: [0, 90] },
+  width: 6,
+}],
+geo: { projection: 'orthographic' }</pre
+            >
+          </section>
+
+          <section class="card">
+            <p class="kicker">Reading it honestly</p>
+            <h2>Up to read, radial to show</h2>
+            <p class="note">
+              A radial spike leans with the sphere, so one near the centre of the disc points at
+              the reader and shows little of its length, and two equal values look unequal
+              depending on where they stand. That makes radial spikes a way to present a globe
+              rather than to compare values, and it is why <code>'up'</code> is the default. The
+              key under a radial globe measures a spike at the limb, the one place it shows its
+              whole length, and development mode says when many spikes face the reader.
+            </p>
+          </section>
+        </div>
+      </div>
+    </main>
+
+    <script src="../dist/apexmaps.min.js"></script>
+    <script src="_shared.js"></script>
+    <script>
+      const RAMP = ['#d6e4f0', '#9ec3de', '#5f9bc8', '#2f6ea8', '#1b4479']
+      const FONT = '-apple-system, BlinkMacSystemFont, Inter, "Segoe UI", Roboto, sans-serif'
+
+      // UN World Urbanization Prospects, 2018 revision: the largest urban
+      // agglomerations, in millions, binned onto the lattice by position.
+      const CITIES = [
+        { name: 'Tokyo', lon: 139.69, lat: 35.69, value: 37.4 },
+        { name: 'Delhi', lon: 77.21, lat: 28.61, value: 28.5 },
+        { name: 'Shanghai', lon: 121.47, lat: 31.23, value: 25.6 },
+        { name: 'São Paulo', lon: -46.63, lat: -23.55, value: 21.7 },
+        { name: 'Mexico City', lon: -99.13, lat: 19.43, value: 21.6 },
+        { name: 'Cairo', lon: 31.24, lat: 30.04, value: 20.1 },
+        { name: 'Mumbai', lon: 72.88, lat: 19.08, value: 20.0 },
+        { name: 'Beijing', lon: 116.41, lat: 39.9, value: 19.6 },
+        { name: 'Dhaka', lon: 90.41, lat: 23.81, value: 19.6 },
+        { name: 'Osaka', lon: 135.5, lat: 34.69, value: 19.3 },
+        { name: 'New York', lon: -74.01, lat: 40.71, value: 18.8 },
+        { name: 'Karachi', lon: 67.01, lat: 24.86, value: 15.4 },
+        { name: 'Buenos Aires', lon: -58.38, lat: -34.6, value: 15.0 },
+        { name: 'Istanbul', lon: 28.98, lat: 41.01, value: 14.8 },
+        { name: 'Kolkata', lon: 88.36, lat: 22.57, value: 14.7 },
+        { name: 'Lagos', lon: 3.38, lat: 6.52, value: 13.9 },
+        { name: 'Manila', lon: 120.98, lat: 14.6, value: 13.5 },
+        { name: 'Rio de Janeiro', lon: -43.17, lat: -22.91, value: 13.3 },
+        { name: 'Los Angeles', lon: -118.24, lat: 34.05, value: 12.5 },
+        { name: 'Moscow', lon: 37.62, lat: 55.75, value: 12.4 },
+        { name: 'Paris', lon: 2.35, lat: 48.86, value: 10.9 },
+        { name: 'Lima', lon: -77.04, lat: -12.05, value: 10.4 },
+        { name: 'Bangkok', lon: 100.5, lat: 13.76, value: 10.2 },
+        { name: 'Johannesburg', lon: 28.05, lat: -26.2, value: 9.4 },
+        { name: 'London', lon: -0.13, lat: 51.51, value: 9.0 },
+      ]
+
+      const pressed = (group, value) => {
+        for (const button of document.querySelectorAll(`#${group} button`)) {
+          button.setAttribute('aria-pressed', String(button.dataset.value === value))
+        }
+      }
+
+      Demo.ready(
+        Demo.places('world-countries-110m.json').then((world) => {
+          const data = world.map((place) => ({
+            name: place.name,
+            value: Demo.field(place),
+            // An illustrative total, for sharing out per dot.
+            total: Math.round(Demo.field(place, { min: 1, max: 60, phase: 1.3 }) * 1e6),
+          }))
+
+          const state = { height: 'on', per: 'region', shape: 'hexagon', tilt: 35 }
+
+          const height = () => {
+            if (state.height === 'off') return undefined
+            if (state.per === 'dot') return { field: 'total', per: 'dot', name: 'Total per dot' }
+            if (state.per === 'points') return { data: CITIES, name: 'City population (M)' }
+            return true
+          }
+
+          const series = () => ({
+            type: 'pixel',
+            name: 'Index',
+            joinBy: 'name',
+            data,
+            shape: state.shape,
+            spacing: 3,
+            size: state.shape === 'hexagon' ? '96%' : '84%',
+            scale: { palette: RAMP },
+            height: height(),
+          })
+
+          const element = document.getElementById('map')
+          const chart = Demo.watch(
+            'columns',
+            new ApexMaps(element, {
+              chart: { height: 540, fontFamily: FONT, animations: { entrance: true } },
+              geo: {
+                map: 'world/countries@110m',
+                view: { fit: Demo.INHABITED, padding: 10, tilt: state.tilt },
+              },
+              series: [series()],
+              legend: {
+                title: 'Composite index (illustrative)',
+                align: 'center',
+                formatter: (item) =>
+                  item.isNull ? 'No data' : `${Math.round(item.from)} to ${Math.round(item.to)}`,
+              },
+              tooltip: {
+                formatter: ({ name, value, height }) =>
+                  `<div style="font-weight:640;margin-bottom:2px">${name}</div>` +
+                  `<div style="font-variant-numeric:tabular-nums">Index ${
+                    value == null ? 'no data' : Demo.fmt.one(value)
+                  }</div>` +
+                  (height != null && state.per !== 'region'
+                    ? `<div style="font-variant-numeric:tabular-nums">${
+                        state.per === 'points'
+                          ? `Cities ${Demo.fmt.one(height)}M`
+                          : `${Demo.fmt.compact(height)} per dot`
+                      }</div>`
+                    : ''),
+              },
+            }),
+          )
+
+          /**
+           * The countries the columns in front hide entirely, read from the
+           * series' development advice, which is where the map says so.
+           */
+          const refresh = () => {
+            const faces = element.querySelectorAll('path.apexmaps-column').length
+            document.getElementById('stat-faces').textContent = Demo.fmt.int(faces)
+            const note = (chart.series[0]?.advise() ?? []).find((n) => /wholly hidden/.test(n))
+            // The names are in the brackets after "in front of them", not the
+            // "(s)" of "region(s)" earlier in the sentence.
+            const names = note ? /them \(([^)]*)\)/.exec(note)?.[1] : ''
+            const count = note ? Number(/^(\d+)/.exec(note)?.[1] ?? 0) : 0
+            document.getElementById('stat-hidden').textContent = String(count)
+            document.getElementById('hidden').textContent = count
+              ? `Wholly hidden behind taller columns: ${names}. Hover or focus one to raise it.`
+              : state.height === 'on' && state.tilt > 0
+                ? 'No country is wholly hidden behind the columns in front of it.'
+                : ''
+          }
+
+          // Counted once the columns have finished moving: mid-tween a face on
+          // its way to the ground is still on the page.
+          let pending = 0
+          const refreshSoon = () => {
+            clearTimeout(pending)
+            pending = setTimeout(refresh, 700)
+          }
+
+          const redraw = () => {
+            chart.updateSeries([series()])
+            refreshSoon()
+          }
+
+          // Muting a class lays it flat, which changes what is hidden.
+          chart.on('legendToggle', refreshSoon)
+
+          for (const group of ['height', 'per', 'shape']) {
+            document.getElementById(group).addEventListener('click', (event) => {
+              const button = event.target.closest('button')
+              if (!button) return
+              state[group] = button.dataset.value
+              pressed(group, button.dataset.value)
+              redraw()
+            })
+          }
+
+          document.getElementById('tilt').addEventListener('change', async (event) => {
+            state.tilt = Number(event.target.value)
+            await chart.updateOptions({ geo: { view: { tilt: state.tilt } } })
+            refreshSoon()
+          })
+          document.getElementById('tilt').addEventListener('input', (event) => {
+            document.getElementById('tilt-readout').textContent = `${event.target.value}°`
+          })
+
+          /* ---- figure 2: spikes on a turning globe ------------------------ */
+
+          const GOLD = '#f0b43c'
+          const NIGHT_RAMP = ['#34425a', '#56627a', '#8a8467', '#c09a4f', '#f0b43c']
+          const globeState = { direction: 'radial', stand: 'cities', turning: 'on' }
+          // The cities' middle is near 25°N. Radial, the view sits about fifty
+          // degrees south of it, so the cities stand near the top limb, where a
+          // radial spike shows its length. Standing up, it looks straight at
+          // them, which is where lengths are compared.
+          const VIEW_LAT = { radial: 25, up: -20 }
+          let spin = [-20, VIEW_LAT.radial, 0]
+
+          const globeSeries = () =>
+            globeState.stand === 'cities'
+              ? [
+                  {
+                    type: 'spike',
+                    name: 'Urban population (M)',
+                    data: CITIES,
+                    color: GOLD,
+                    direction: globeState.direction,
+                    height: { range: [0, 70] },
+                  },
+                ]
+              : [
+                  {
+                    type: 'pixel',
+                    name: 'Index',
+                    joinBy: 'name',
+                    data,
+                    shape: 'circle',
+                    spacing: 4,
+                    size: '70%',
+                    scale: { palette: NIGHT_RAMP },
+                    height: true,
+                  },
+                ]
+
+          const globeElement = document.getElementById('globe')
+          const globe = Demo.watch(
+            'spikes',
+            new ApexMaps(globeElement, {
+              chart: { height: 520, fontFamily: FONT, animations: { entrance: true } },
+              theme: { mode: 'dark' },
+              geo: {
+                map: 'world/countries@110m',
+                projection: { name: 'orthographic', rotate: spin },
+                view: { fit: 'world', padding: 12 },
+                sphere: { show: true, fill: '#0d121b', stroke: 'rgba(255,255,255,0.08)' },
+              },
+              series: globeSeries(),
+              legend: { align: 'center' },
+              tooltip: {
+                formatter: ({ name, value }) =>
+                  `<div style="font-weight:640;margin-bottom:2px">${name}</div>` +
+                  `<div style="font-variant-numeric:tabular-nums">${
+                    value == null
+                      ? 'No data'
+                      : globeState.stand === 'cities'
+                        ? `${Demo.fmt.one(value)}M people`
+                        : `Index ${Demo.fmt.one(value)}`
+                  }</div>`,
+              },
+            }),
+          )
+
+          /** What is on screen, counted off the page. */
+          const countSpikes = () => {
+            const cities = globeState.stand === 'cities'
+            const drawn = cities
+              ? globeElement.querySelectorAll('g.apexmaps-spike').length
+              : globeElement.querySelectorAll('.apexmaps-columns path.apexmaps-column').length
+            const far = cities
+              ? globeElement.querySelectorAll('.apexmaps-spikes-far g.apexmaps-spike').length
+              : globeElement.querySelectorAll('.apexmaps-columns-far path').length
+            document.getElementById('stat-spikes').textContent = Demo.fmt.int(drawn)
+            document.getElementById('stat-far').textContent = Demo.fmt.int(far)
+            document.querySelector('#stat-spikes + .stat__label').textContent = cities
+              ? 'Spikes drawn'
+              : 'Spike paths'
+          }
+
+          // A slow turn, a fifth of a degree a frame, paused while the pointer is
+          // over the globe so a spike can be read, and off for a reader who asked
+          // for less motion.
+          const reduced = window.matchMedia('(prefers-reduced-motion: reduce)').matches
+          if (reduced) {
+            globeState.turning = 'off'
+            pressed('turning', 'off')
+          }
+          let over = false
+          let frames = 0
+          globeElement.addEventListener('pointerenter', () => (over = true))
+          globeElement.addEventListener('pointerleave', () => (over = false))
+          globe.on('rotate', ({ rotate }) => (spin = [...rotate]))
+          const turn = () => {
+            if (globeState.turning === 'on' && !over && globe.rendered) {
+              spin = [spin[0] + 0.2, spin[1], 0]
+              globe.rotateTo(spin)
+              if (++frames % 15 === 0) countSpikes()
+            }
+            requestAnimationFrame(turn)
+          }
+
+          const regroup = async () => {
+            pressed('direction', globeState.direction)
+            for (const button of document.querySelectorAll('#direction button')) {
+              button.disabled = globeState.stand === 'lattice'
+            }
+            // A lattice on a globe always stands radially.
+            const radial = globeState.stand === 'lattice' || globeState.direction === 'radial'
+            spin = [spin[0], radial ? VIEW_LAT.radial : VIEW_LAT.up, 0]
+            await globe.updateOptions({
+              geo: { projection: { name: 'orthographic', rotate: spin } },
+              series: globeSeries(),
+            })
+            countSpikes()
+          }
+
+          for (const group of ['direction', 'stand', 'turning']) {
+            document.getElementById(group).addEventListener('click', (event) => {
+              const button = event.target.closest('button')
+              if (!button || button.disabled) return
+              globeState[group] = button.dataset.value
+              pressed(group, button.dataset.value)
+              if (group !== 'turning') regroup()
+            })
+          }
+
+          return Promise.all([
+            chart.render().then(() => {
+              refresh()
+              // Again once the entrance grow has settled.
+              setTimeout(refresh, 1400)
+            }),
+            globe.render().then(() => {
+              countSpikes()
+              requestAnimationFrame(turn)
+            }),
+          ])
+        }),
+      )
+    </script>
+  </body>
+</html>
